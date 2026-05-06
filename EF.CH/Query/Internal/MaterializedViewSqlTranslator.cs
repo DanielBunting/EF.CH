@@ -240,11 +240,15 @@ internal class MaterializedViewExpressionVisitor : ExpressionVisitor
             }
         }
 
-        // ClickHouse-specific extension methods on IQueryable<T>. The runtime
-        // pipeline rewrites these in the preprocessor; the design-time MV
-        // translator must recognise them directly because it doesn't go through
-        // that preprocessor.
-        if (node.Method.DeclaringType?.FullName == "EF.CH.Extensions.ClickHouseQueryableExtensions")
+        // ClickHouse-specific extension methods. The runtime pipeline rewrites
+        // these in the preprocessor; the design-time MV translator must
+        // recognise them directly because it doesn't go through that
+        // preprocessor. ASOF and ARRAY JOIN extend IQueryable<T> (they're also
+        // runtime-supported); the rest extend IClickHouseMvSource<T> in
+        // MaterializedViewQueryableExtensions, since they only translate
+        // inside an MV definition.
+        var declaringType = node.Method.DeclaringType?.FullName;
+        if (declaringType == "EF.CH.Extensions.ClickHouseQueryableExtensions")
         {
             switch (node.Method.Name)
             {
@@ -253,6 +257,17 @@ internal class MaterializedViewExpressionVisitor : ExpressionVisitor
                     return VisitAsofJoin(node, kind: "ASOF INNER");
                 case "AsofLeftJoin":
                     return VisitAsofJoin(node, kind: "ASOF LEFT");
+                // ARRAY JOIN — flattens an array column inline.
+                case "ArrayJoin":
+                    return VisitArrayJoin(node, isLeft: false);
+                case "LeftArrayJoin":
+                    return VisitArrayJoin(node, isLeft: true);
+            }
+        }
+        else if (declaringType == "EF.CH.Extensions.MaterializedViewQueryableExtensions")
+        {
+            switch (node.Method.Name)
+            {
                 // ANY strictness — one match per left row.
                 case "AnyJoin":
                     return VisitJoin(node, kind: "ANY INNER");
@@ -277,11 +292,6 @@ internal class MaterializedViewExpressionVisitor : ExpressionVisitor
                 // CROSS — no ON predicate.
                 case "CrossJoin":
                     return VisitCrossJoin(node);
-                // ARRAY JOIN — flattens an array column inline.
-                case "ArrayJoin":
-                    return VisitArrayJoin(node, isLeft: false);
-                case "LeftArrayJoin":
-                    return VisitArrayJoin(node, isLeft: true);
             }
         }
 
