@@ -3,6 +3,7 @@ using EF.CH.BulkInsert;
 using EF.CH.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.ClickHouse;
+using EF.CH.Metadata;
 
 // ============================================================
 // Event Analytics Pipeline Sample
@@ -26,7 +27,7 @@ using Testcontainers.ClickHouse;
 // ============================================================
 
 var container = new ClickHouseBuilder()
-    .WithImage("clickhouse/clickhouse-server:latest")
+    .WithImage("clickhouse/clickhouse-server:25.6")
     .Build();
 
 Console.WriteLine("Starting ClickHouse container...");
@@ -462,7 +463,7 @@ public class AnalyticsDbContext(string connectionString) : DbContext
             entity.ToTable("page_view_summary_mv");
             entity.HasNoKey();
             entity.UseSummingMergeTree(x => new { x.Date, x.Page });
-            entity.HasPartitionByMonth(x => x.Date);
+            entity.HasPartitionBy(x => x.Date, PartitionGranularity.Month);
 
             entity.Property(e => e.Page).HasLowCardinality();
             entity.Property(e => e.UniqueVisitors)
@@ -473,22 +474,19 @@ public class AnalyticsDbContext(string connectionString) : DbContext
                 .OrderBy(x => x.Page)
                 .ThenBy(x => x.Date);
 
-            // Materialized view: count page views from raw events
-            // Cast count() to Int64 to match the C# long property type
-            entity.AsMaterializedViewRaw(
-                sourceTable: "raw_events",
-                selectSql: @"
-                    SELECT
-                        toDate(""Timestamp"") AS ""Date"",
-                        ""Page"",
-                        toInt64(count()) AS ""ViewCount"",
-                        toInt64(1) AS ""UniqueVisitors""
-                    FROM ""raw_events""
-                    WHERE ""EventType"" = 'page_view'
-                    GROUP BY ""Date"", ""Page""
-                ",
-                populate: false);
+            // Materialized view: count page views from raw events using typed LINQ.
+
         });
+        modelBuilder.MaterializedView<PageViewSummary>().From<RawEvent>().DefinedAs(events => events
+                .Where(e => e.EventType == "page_view")
+                .GroupBy(e => new { Date = e.Timestamp.Date, e.Page })
+                .Select(g => new PageViewSummary
+                {
+                    Date = g.Key.Date,
+                    Page = g.Key.Page,
+                    ViewCount = g.Count(),
+                    UniqueVisitors = 1L,
+                }));
 
         // ============================================================
         // ReplacingMergeTree: Latest user session state
@@ -497,9 +495,7 @@ public class AnalyticsDbContext(string connectionString) : DbContext
         {
             entity.ToTable("user_sessions");
             entity.HasNoKey();
-            entity.UseReplacingMergeTree(
-                x => x.Version,
-                x => new { x.UserId });
+            entity.UseReplacingMergeTree(x => new { x.UserId }).WithVersion(x => x.Version);
 
             entity.Property(e => e.UserId).HasLowCardinality();
         });

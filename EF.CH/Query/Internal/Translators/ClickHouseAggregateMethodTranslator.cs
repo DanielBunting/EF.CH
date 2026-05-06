@@ -39,7 +39,19 @@ public class ClickHouseAggregateMethodCallTranslator
         // Store model for defaultForNull lookups
         _currentModel = model;
 
-        // Handle ClickHouseAggregates extension methods
+        // Merge-sentinel: the preprocessor rewrote `g.XxxMerge(sel)` into a surrogate
+        // Enumerable.Sum/Count/… with the selector wrapped in ClickHouseFunctions.MergeSentinel.
+        // The selector was translated to a ClickHouseMergeSentinelExpression; unwrap it here
+        // and emit the real xxxMerge(state) function, bypassing the outer surrogate aggregate.
+        if (source.Selector is Expressions.ClickHouseMergeSentinelExpression sentinel)
+        {
+            // Use the sentinel's own (real) return type — that's what the user declared —
+            // and ignore the outer surrogate method's return type.
+            return TranslateMergeSentinel(sentinel, sentinel.Type);
+        }
+
+        // Handle ClickHouseAggregates extension methods (primarily from MV contexts where
+        // the preprocessor rewrite does not run — those are static-form calls, not IGrouping-form).
         if (method.DeclaringType?.FullName == "EF.CH.Extensions.ClickHouseAggregates")
         {
             return TranslateClickHouseAggregate(method, source, arguments);
@@ -100,25 +112,26 @@ public class ClickHouseAggregateMethodCallTranslator
             // Use avgOrNullIf(value, condition) to exclude defaultForNull values
             return _sqlExpressionFactory.Function(
                 "avgOrNullIf",
-                new[] { convertedArgument, defaultForNullCondition },
+                [convertedArgument, defaultForNullCondition],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false, false },
+                argumentsPropagateNullability: [false, false],
                 returnType);
         }
 
         // Use avgOrNull for null-safe behavior (returns NULL for empty set)
         return _sqlExpressionFactory.Function(
             "avgOrNull",
-            new[] { convertedArgument },
+            [convertedArgument],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             returnType);
     }
 
     /// <summary>
     /// Translates Sum to sumOrNull for null-safe behavior.
     /// For defaultForNull columns, uses sumOrNullIf to exclude defaultForNull values.
-    /// ClickHouse sum returns Int64, so we wrap in toInt32/toInt64 for type compatibility.
+    /// ClickHouse sumOrNull returns Nullable(Int64); we adapt to the requested .NET return type
+    /// without ever wrapping the raw NULL in a non-nullable CAST (which CH 25.6 rejects with code 349).
     /// </summary>
     private SqlExpression? TranslateSum(
         EnumerableExpression source,
@@ -131,46 +144,32 @@ public class ClickHouseAggregateMethodCallTranslator
             return null;
         }
 
-        // ClickHouse sumOrNull returns Int64/UInt64, but we need to match the expected return type
-        // The actual return type from ClickHouse for sum
+        // ClickHouse sumOrNull returns Nullable(Int64) at the server level.
         var clickHouseReturnType = typeof(long?);
 
         SqlExpression sumExpr;
 
-        // Check if this column has a defaultForNull default
         var defaultForNullCondition = TryCreateSentinelExclusionCondition(argument);
         if (defaultForNullCondition != null)
         {
-            // Use sumOrNullIf(value, condition) to exclude defaultForNull values
             sumExpr = _sqlExpressionFactory.Function(
                 "sumOrNullIf",
-                new[] { argument, defaultForNullCondition },
+                [argument, defaultForNullCondition],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false, false },
+                argumentsPropagateNullability: [false, false],
                 clickHouseReturnType);
         }
         else
         {
-            // Use sumOrNull for null-safe behavior (returns NULL for empty set)
             sumExpr = _sqlExpressionFactory.Function(
                 "sumOrNull",
-                new[] { argument },
+                [argument],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false },
+                argumentsPropagateNullability: [false],
                 clickHouseReturnType);
         }
 
-        // If return type differs from Int64, wrap in conversion
-        // Use CAST for type conversion (toInt32OrNull is for string parsing)
-        var underlyingReturnType = Nullable.GetUnderlyingType(returnType) ?? returnType;
-        if (underlyingReturnType == typeof(int))
-        {
-            // Cast Int64 to Int32
-            return _sqlExpressionFactory.Convert(sumExpr, returnType);
-        }
-
-        // For long/Int64, just ensure type mapping is correct
-        return _sqlExpressionFactory.Convert(sumExpr, returnType);
+        return AdaptSumOrNullToReturnType(sumExpr, returnType, source, argument);
     }
 
     /// <summary>
@@ -195,17 +194,17 @@ public class ClickHouseAggregateMethodCallTranslator
             // Use minOrNullIf(value, condition) to exclude defaultForNull values
             return _sqlExpressionFactory.Function(
                 "minOrNullIf",
-                new[] { argument, defaultForNullCondition },
+                [argument, defaultForNullCondition],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false, false },
+                argumentsPropagateNullability: [false, false],
                 returnType);
         }
 
         return _sqlExpressionFactory.Function(
             "minOrNull",
-            new[] { argument },
+            [argument],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             returnType);
     }
 
@@ -231,17 +230,17 @@ public class ClickHouseAggregateMethodCallTranslator
             // Use maxOrNullIf(value, condition) to exclude defaultForNull values
             return _sqlExpressionFactory.Function(
                 "maxOrNullIf",
-                new[] { argument, defaultForNullCondition },
+                [argument, defaultForNullCondition],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false, false },
+                argumentsPropagateNullability: [false, false],
                 returnType);
         }
 
         return _sqlExpressionFactory.Function(
             "maxOrNull",
-            new[] { argument },
+            [argument],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             returnType);
     }
 
@@ -270,18 +269,18 @@ public class ClickHouseAggregateMethodCallTranslator
             // Count with predicate: countIf(predicate)
             countExpr = _sqlExpressionFactory.Function(
                 "countIf",
-                new[] { predicate },
+                [predicate],
                 nullable: false,
-                argumentsPropagateNullability: new[] { false },
+                argumentsPropagateNullability: [false],
                 typeof(ulong));
         }
 
         // Wrap in toInt32() for .NET Int32 compatibility
         return _sqlExpressionFactory.Function(
             "toInt32",
-            new[] { countExpr },
+            [countExpr],
             nullable: false,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(int));
     }
 
@@ -310,18 +309,18 @@ public class ClickHouseAggregateMethodCallTranslator
             // Count with predicate
             countExpr = _sqlExpressionFactory.Function(
                 "countIf",
-                new[] { predicate },
+                [predicate],
                 nullable: false,
-                argumentsPropagateNullability: new[] { false },
+                argumentsPropagateNullability: [false],
                 typeof(ulong));
         }
 
         // Wrap in toInt64() for .NET Int64 compatibility
         return _sqlExpressionFactory.Function(
             "toInt64",
-            new[] { countExpr },
+            [countExpr],
             nullable: false,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(long));
     }
 
@@ -501,7 +500,7 @@ public class ClickHouseAggregateMethodCallTranslator
 
             // If combinators - conditional aggregation
             "CountIf" => TranslateCountIfCombinator(argument),
-            "SumIf" => TranslateIfCombinator("sumIf", arguments, returnType),
+            "SumIf" => TranslateSumIfCombinator(arguments, returnType),
             "AvgIf" => TranslateIfCombinator("avgIf", arguments, typeof(double)),
             "MinIf" => TranslateIfCombinator("minIf", arguments, returnType),
             "MaxIf" => TranslateIfCombinator("maxIf", arguments, returnType),
@@ -510,6 +509,33 @@ public class ClickHouseAggregateMethodCallTranslator
             "AnyIf" => TranslateIfCombinator("anyIf", arguments, returnType),
             "AnyLastIf" => TranslateIfCombinator("anyLastIf", arguments, returnType),
             "QuantileIf" => TranslateQuantileIf(arguments),
+            "ArgMaxIf" => TranslateTwoArgIfCombinator("argMaxIf", arguments, returnType),
+            "ArgMinIf" => TranslateTwoArgIfCombinator("argMinIf", arguments, returnType),
+            "TopKIf" => TranslateTopKIf(arguments, returnType),
+            "TopKWeightedIf" => TranslateTopKWeightedIf(arguments, returnType),
+            "GroupArrayIf" => TranslateGroupArrayIf(arguments, returnType),
+            "GroupUniqArrayIf" => TranslateGroupUniqArrayIf(arguments, returnType),
+            "MedianIf" => TranslateIfCombinator("medianIf", arguments, typeof(double)),
+            "StddevPopIf" => TranslateIfCombinator("stddevPopIf", arguments, typeof(double)),
+            "StddevSampIf" => TranslateIfCombinator("stddevSampIf", arguments, typeof(double)),
+            "VarPopIf" => TranslateIfCombinator("varPopIf", arguments, typeof(double)),
+            "VarSampIf" => TranslateIfCombinator("varSampIf", arguments, typeof(double)),
+            "UniqCombinedIf" => TranslateIfCombinator("uniqCombinedIf", arguments, typeof(ulong)),
+            "UniqCombined64If" => TranslateIfCombinator("uniqCombined64If", arguments, typeof(ulong)),
+            "UniqHLL12If" => TranslateIfCombinator("uniqHLL12If", arguments, typeof(ulong)),
+            "UniqThetaIf" => TranslateIfCombinator("uniqThetaIf", arguments, typeof(ulong)),
+            "QuantileTDigestIf" => TranslateParametricIfCombinator("quantileTDigestIf", arguments),
+            "QuantileExactIf" => TranslateParametricIfCombinator("quantileExactIf", arguments),
+            "QuantileTimingIf" => TranslateParametricIfCombinator("quantileTimingIf", arguments),
+            "QuantileDDIf" => TranslateQuantileDDIf(arguments),
+            "QuantilesIf" => TranslateMultiQuantileIf("quantilesIf", arguments),
+            "QuantilesTDigestIf" => TranslateMultiQuantileIf("quantilesTDigestIf", arguments),
+
+            // Typed-return aggregates — surface the native ClickHouse return type.
+            // count() / sum() in ClickHouse already return UInt64 / Int64; this
+            // path lets users skip the (ulong) cast in their projections.
+            "CountUInt64" => TranslateNoArgAggregate("count", typeof(ulong)),
+            "SumUInt64" => TranslateSimpleAggregate("sum", argument, typeof(ulong)),
 
             _ => null
         };
@@ -524,9 +550,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             functionName,
-            new[] { argument },
+            [argument],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             returnType);
     }
 
@@ -539,9 +565,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             functionName,
-            new[] { arguments[0], arguments[1] },
+            [arguments[0], arguments[1]],
             nullable: true,
-            argumentsPropagateNullability: new[] { false, false },
+            argumentsPropagateNullability: [false, false],
             returnType);
     }
 
@@ -566,9 +592,9 @@ public class ClickHouseAggregateMethodCallTranslator
         // ClickHouse parametric aggregate: quantile(0.95)(column)
         var innerFunction = _sqlExpressionFactory.Function(
             $"quantile({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(double));
 
         return innerFunction;
@@ -581,9 +607,9 @@ public class ClickHouseAggregateMethodCallTranslator
             // Simple groupArray(column)
             return _sqlExpressionFactory.Function(
                 "groupArray",
-                new[] { arguments[0] },
+                [arguments[0]],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false },
+                argumentsPropagateNullability: [false],
                 returnType);
         }
         else if (arguments.Count >= 2)
@@ -596,9 +622,9 @@ public class ClickHouseAggregateMethodCallTranslator
             {
                 return _sqlExpressionFactory.Function(
                     $"groupArray({maxSize})",
-                    new[] { selectorArg },
+                    [selectorArg],
                     nullable: true,
-                    argumentsPropagateNullability: new[] { false },
+                    argumentsPropagateNullability: [false],
                     returnType);
             }
         }
@@ -621,9 +647,9 @@ public class ClickHouseAggregateMethodCallTranslator
         {
             return _sqlExpressionFactory.Function(
                 $"topK({k})",
-                new[] { selectorArg },
+                [selectorArg],
                 nullable: true,
-                argumentsPropagateNullability: new[] { false },
+                argumentsPropagateNullability: [false],
                 returnType);
         }
 
@@ -666,9 +692,9 @@ public class ClickHouseAggregateMethodCallTranslator
         // Create quantileState(level)(column) as a nested function call
         return _sqlExpressionFactory.Function(
             $"quantileState({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(byte[]));
     }
 
@@ -695,9 +721,9 @@ public class ClickHouseAggregateMethodCallTranslator
         // Create quantileMerge(level)(column) as a nested function call
         return _sqlExpressionFactory.Function(
             $"quantileMerge({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(double));
     }
 
@@ -713,14 +739,17 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             "countIf",
-            new[] { predicate },
+            [predicate],
             nullable: false,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(long));
     }
 
     /// <summary>
     /// Translates If combinators like sumIf(column, condition), avgIf(column, condition), etc.
+    /// When the selector is a defaultForNull column, the sentinel-exclusion is ANDed into the
+    /// predicate; for sum/avg/min/max the function is also upgraded to its *OrNullIf variant so
+    /// all-sentinel slices return NULL instead of 0 (matching the defaultForNull contract).
     /// </summary>
     private SqlExpression? TranslateIfCombinator(
         string functionName,
@@ -736,12 +765,384 @@ public class ClickHouseAggregateMethodCallTranslator
         var selectorArg = arguments[0];
         var predicateArg = arguments[1];
 
+        var sentinelCondition = TryCreateSentinelExclusionCondition(selectorArg);
+        if (sentinelCondition != null)
+        {
+            predicateArg = _sqlExpressionFactory.AndAlso(predicateArg, sentinelCondition);
+            functionName = UpgradeToOrNullIf(functionName);
+        }
+
         return _sqlExpressionFactory.Function(
             functionName,
-            new[] { selectorArg, predicateArg },
+            [selectorArg, predicateArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false, false },
+            argumentsPropagateNullability: [false, false],
             returnType);
+    }
+
+    /// <summary>
+    /// Translates SumIf with defaultForNull sentinel composition and Int64 return-type coercion.
+    /// Mirrors the Int64-wrap-in-Convert pattern from TranslateSum so SumIf&lt;T, decimal&gt;
+    /// yields the user's declared return type rather than the raw ClickHouse Int64.
+    /// </summary>
+    private SqlExpression? TranslateSumIfCombinator(IReadOnlyList<SqlExpression> arguments, Type returnType)
+    {
+        if (arguments.Count < 2)
+        {
+            return null;
+        }
+
+        var selectorArg = arguments[0];
+        var predicateArg = arguments[1];
+
+        var functionName = "sumIf";
+        var sentinelCondition = TryCreateSentinelExclusionCondition(selectorArg);
+        if (sentinelCondition != null)
+        {
+            predicateArg = _sqlExpressionFactory.AndAlso(predicateArg, sentinelCondition);
+            functionName = "sumOrNullIf";
+        }
+
+        // ClickHouse sumIf / sumOrNullIf returns Nullable(Int64); reshape to the .NET return type
+        // without falling into the CAST(NULL, 'Int64') trap on empty groups.
+        var clickHouseReturnType = typeof(long?);
+        var sumExpr = _sqlExpressionFactory.Function(
+            functionName,
+            [selectorArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            clickHouseReturnType);
+
+        return AdaptSumOrNullToReturnType(sumExpr, returnType);
+    }
+
+    /// <summary>
+    /// Adapts a <c>sumOrNull(...)</c> / <c>sumOrNullIf(...)</c> result (typed as <c>Nullable(Int64)</c>)
+    /// to the user's declared .NET return type:
+    /// <list type="bullet">
+    /// <item>Nullable target, same width (<c>long?</c>): return as-is — the inner function already
+    /// produces the right shape.</item>
+    /// <item>Nullable target, different width (<c>int?</c>, <c>short?</c>, …): emit
+    /// <c>CAST(sumOrNull(...), 'Nullable(Int32)')</c> so an empty group's NULL passes through.</item>
+    /// <item>Non-nullable target (<c>long</c>, <c>int</c>, …): coalesce the NULL to 0 first, then cast
+    /// if the width differs. This preserves <see cref="System.Linq.Enumerable.Sum(IEnumerable{long})"/>'s "0 for empty"
+    /// contract without ever asking ClickHouse to <c>CAST(NULL, 'Int64')</c>.</item>
+    /// </list>
+    /// </summary>
+    private SqlExpression AdaptSumOrNullToReturnType(SqlExpression sumExpr, Type returnType, EnumerableExpression? source = null, SqlExpression? argument = null)
+    {
+        var underlying = Nullable.GetUnderlyingType(returnType) ?? returnType;
+
+        // Same width as ClickHouse's natural sumOrNull return (Int64): no cast needed. EF's
+        // aggregate shaper already wraps the projection in a Nullable<T>, so a NULL from an
+        // empty group flows through to .NET as null on a Sum<long?> projection, while a
+        // populated group reads as long via the outer (long? → long) shaper convert.
+        if (underlying == typeof(long))
+        {
+            return sumExpr;
+        }
+
+        if (returnType != underlying)
+        {
+            // Narrower nullable target (e.g. int?, short?, decimal?). Cast to Nullable(<width>)
+            // so an empty group's NULL is preserved through the cast.
+            var chType = ClickHouseCastTypeNameFor(underlying) ?? "Int64";
+            return _sqlExpressionFactory.Function(
+                "CAST",
+                [sumExpr, _sqlExpressionFactory.Constant($"Nullable({chType})")],
+                nullable: true,
+                argumentsPropagateNullability: [false, false],
+                returnType);
+        }
+
+        // Narrower non-nullable target (e.g. int, short). Coalesce NULL → 0 first, then narrow.
+        // This preserves Enumerable.Sum's "0 for empty" contract without ever asking ClickHouse
+        // to CAST(NULL, '<non-nullable>') — which CH 25.6 rejects with code 349.
+        var zero = _sqlExpressionFactory.Constant(0L, _typeMappingSource.FindMapping(typeof(long)));
+        var coalesced = _sqlExpressionFactory.Function(
+            "ifNull",
+            [sumExpr, zero],
+            nullable: false,
+            argumentsPropagateNullability: [false, false],
+            typeof(long));
+        return _sqlExpressionFactory.Convert(coalesced, returnType);
+    }
+
+    private static string? ClickHouseCastTypeNameFor(Type clrType) => clrType.Name switch
+    {
+        "Int64" => "Int64",
+        "Int32" => "Int32",
+        "Int16" => "Int16",
+        "SByte" => "Int8",
+        "UInt64" => "UInt64",
+        "UInt32" => "UInt32",
+        "UInt16" => "UInt16",
+        "Byte" => "UInt8",
+        "Single" => "Float32",
+        "Double" => "Float64",
+        "Decimal" => "Decimal128(9)",
+        _ => null,
+    };
+
+    /// <summary>
+    /// Upgrades an If combinator function name to its OrNullIf variant for aggregates that have one.
+    /// Only sum/avg/min/max support OrNull; uniq/any/etc. keep their base name.
+    /// </summary>
+    private static string UpgradeToOrNullIf(string functionName) => functionName switch
+    {
+        "sumIf" => "sumOrNullIf",
+        "avgIf" => "avgOrNullIf",
+        "minIf" => "minOrNullIf",
+        "maxIf" => "maxOrNullIf",
+        _ => functionName
+    };
+
+    /// <summary>
+    /// Translates two-selector If combinators like argMaxIf(arg, val, condition).
+    /// </summary>
+    private SqlExpression? TranslateTwoArgIfCombinator(
+        string functionName,
+        IReadOnlyList<SqlExpression> arguments,
+        Type returnType)
+    {
+        // Pattern: ArgMaxIf(source, argSelector, valSelector, predicate) -> [arg, val, pred]
+        if (arguments.Count < 3)
+        {
+            return null;
+        }
+
+        return _sqlExpressionFactory.Function(
+            functionName,
+            [arguments[0], arguments[1], arguments[2]],
+            nullable: true,
+            argumentsPropagateNullability: [false, false, false],
+            returnType);
+    }
+
+    /// <summary>
+    /// Translates parametric-level If combinators like quantileTDigestIf(level)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateParametricIfCombinator(
+        string functionName,
+        IReadOnlyList<SqlExpression> arguments)
+    {
+        // Pattern: QuantileXxxIf(source, level, selector, predicate) -> [selector, predicate] with level in name
+        if (arguments.Count < 3)
+        {
+            return null;
+        }
+
+        var levelArg = arguments[0];
+        var selectorArg = arguments[1];
+        var predicateArg = arguments[2];
+
+        if (levelArg is not SqlConstantExpression levelConstant || levelConstant.Value is not double level)
+        {
+            return null;
+        }
+
+        return _sqlExpressionFactory.Function(
+            $"{functionName}({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
+            [selectorArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            typeof(double));
+    }
+
+    /// <summary>
+    /// Translates quantileDDIf(relative_accuracy, level)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateQuantileDDIf(IReadOnlyList<SqlExpression> arguments)
+    {
+        // Pattern: QuantileDDIf(source, relativeAccuracy, level, selector, predicate)
+        if (arguments.Count < 4)
+        {
+            return null;
+        }
+
+        var accuracyArg = arguments[0];
+        var levelArg = arguments[1];
+        var selectorArg = arguments[2];
+        var predicateArg = arguments[3];
+
+        if (accuracyArg is not SqlConstantExpression accuracyConstant || accuracyConstant.Value is not double accuracy)
+        {
+            return null;
+        }
+
+        if (levelArg is not SqlConstantExpression levelConstant || levelConstant.Value is not double level)
+        {
+            return null;
+        }
+
+        var accuracyStr = accuracy.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var levelStr = level.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        return _sqlExpressionFactory.Function(
+            $"quantileDDIf({accuracyStr}, {levelStr})",
+            [selectorArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            typeof(double));
+    }
+
+    /// <summary>
+    /// Translates multi-quantile If combinators like quantilesIf(l1, l2, ...)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateMultiQuantileIf(string functionName, IReadOnlyList<SqlExpression> arguments)
+    {
+        // Pattern: QuantilesIf(source, levels[], selector, predicate)
+        if (arguments.Count < 3)
+        {
+            return null;
+        }
+
+        var levelsArg = arguments[0];
+        var selectorArg = arguments[1];
+        var predicateArg = arguments[2];
+
+        if (levelsArg is not SqlConstantExpression levelsConstant || levelsConstant.Value is not double[] levels)
+        {
+            return null;
+        }
+
+        var levelsStr = string.Join(", ", levels.Select(l => l.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+
+        return _sqlExpressionFactory.Function(
+            $"{functionName}({levelsStr})",
+            [selectorArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            typeof(double[]));
+    }
+
+    /// <summary>
+    /// Translates topKIf(k)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateTopKIf(IReadOnlyList<SqlExpression> arguments, Type returnType)
+    {
+        // Pattern: TopKIf(source, k, selector, predicate)
+        if (arguments.Count < 3)
+        {
+            return null;
+        }
+
+        var kArg = arguments[0];
+        var selectorArg = arguments[1];
+        var predicateArg = arguments[2];
+
+        if (kArg is not SqlConstantExpression kConstant || kConstant.Value is not int k)
+        {
+            return null;
+        }
+
+        return _sqlExpressionFactory.Function(
+            $"topKIf({k})",
+            [selectorArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            returnType);
+    }
+
+    /// <summary>
+    /// Translates topKWeightedIf(k)(column, weight, condition).
+    /// </summary>
+    private SqlExpression? TranslateTopKWeightedIf(IReadOnlyList<SqlExpression> arguments, Type returnType)
+    {
+        // Pattern: TopKWeightedIf(source, k, selector, weightSelector, predicate)
+        if (arguments.Count < 4)
+        {
+            return null;
+        }
+
+        var kArg = arguments[0];
+        var selectorArg = arguments[1];
+        var weightArg = arguments[2];
+        var predicateArg = arguments[3];
+
+        if (kArg is not SqlConstantExpression kConstant || kConstant.Value is not int k)
+        {
+            return null;
+        }
+
+        return _sqlExpressionFactory.Function(
+            $"topKWeightedIf({k})",
+            [selectorArg, weightArg, predicateArg],
+            nullable: true,
+            argumentsPropagateNullability: [false, false, false],
+            returnType);
+    }
+
+    /// <summary>
+    /// Translates groupArrayIf(column, condition) or groupArrayIf(maxSize)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateGroupArrayIf(IReadOnlyList<SqlExpression> arguments, Type returnType)
+    {
+        // Overload 1: GroupArrayIf(source, selector, predicate) -> [selector, predicate]
+        if (arguments.Count == 2)
+        {
+            return _sqlExpressionFactory.Function(
+                "groupArrayIf",
+                [arguments[0], arguments[1]],
+                nullable: true,
+                argumentsPropagateNullability: [false, false],
+                returnType);
+        }
+
+        // Overload 2: GroupArrayIf(source, maxSize, selector, predicate)
+        if (arguments.Count >= 3)
+        {
+            var maxSizeArg = arguments[0];
+            var selectorArg = arguments[1];
+            var predicateArg = arguments[2];
+
+            if (maxSizeArg is SqlConstantExpression maxSizeConstant && maxSizeConstant.Value is int maxSize)
+            {
+                return _sqlExpressionFactory.Function(
+                    $"groupArrayIf({maxSize})",
+                    [selectorArg, predicateArg],
+                    nullable: true,
+                    argumentsPropagateNullability: [false, false],
+                    returnType);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Translates groupUniqArrayIf(column, condition) or groupUniqArrayIf(maxSize)(column, condition).
+    /// </summary>
+    private SqlExpression? TranslateGroupUniqArrayIf(IReadOnlyList<SqlExpression> arguments, Type returnType)
+    {
+        if (arguments.Count == 2)
+        {
+            return _sqlExpressionFactory.Function(
+                "groupUniqArrayIf",
+                [arguments[0], arguments[1]],
+                nullable: true,
+                argumentsPropagateNullability: [false, false],
+                returnType);
+        }
+
+        if (arguments.Count >= 3)
+        {
+            var maxSizeArg = arguments[0];
+            var selectorArg = arguments[1];
+            var predicateArg = arguments[2];
+
+            if (maxSizeArg is SqlConstantExpression maxSizeConstant && maxSizeConstant.Value is int maxSize)
+            {
+                return _sqlExpressionFactory.Function(
+                    $"groupUniqArrayIf({maxSize})",
+                    [selectorArg, predicateArg],
+                    nullable: true,
+                    argumentsPropagateNullability: [false, false],
+                    returnType);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -775,9 +1176,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             $"quantileDD({accuracyStr}, {levelStr})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(double));
     }
 
@@ -802,9 +1203,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             $"{functionName}({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(double));
     }
 
@@ -831,9 +1232,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             $"{functionName}({levelsStr})",
-            new[] { selectorArg },
+            [selectorArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false },
+            argumentsPropagateNullability: [false],
             typeof(double[]));
     }
 
@@ -859,9 +1260,9 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             $"topKWeighted({k})",
-            new[] { selectorArg, weightArg },
+            [selectorArg, weightArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false, false },
+            argumentsPropagateNullability: [false, false],
             returnType);
     }
 
@@ -887,10 +1288,116 @@ public class ClickHouseAggregateMethodCallTranslator
 
         return _sqlExpressionFactory.Function(
             $"quantileIf({level.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-            new[] { selectorArg, predicateArg },
+            [selectorArg, predicateArg],
             nullable: true,
-            argumentsPropagateNullability: new[] { false, false },
+            argumentsPropagateNullability: [false, false],
             typeof(double));
+    }
+
+    /// <summary>
+    /// Extracts the real merge function from a
+    /// <see cref="Expressions.ClickHouseMergeSentinelExpression"/> planted by the preprocessor.
+    /// Wraps the emitted merge in a ClickHouse cast when the user's declared CLR return type
+    /// doesn't match what ClickHouse natively returns — e.g. <c>countMerge</c> / <c>uniqMerge</c>
+    /// return <c>UInt64</c> but the user may declare <c>long</c>.
+    /// </summary>
+    private SqlExpression TranslateMergeSentinel(
+        Expressions.ClickHouseMergeSentinelExpression sentinel,
+        Type returnType)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string functionName = sentinel.FunctionName;
+
+        // Decide whether the parametric float is for the `fn(k)(col)` or `fn(0.5)(col)` form.
+        // Int-parametric (TopK) was stored as double; we detect via integer-valued doubles.
+        if (sentinel.MergeParameter is double p)
+        {
+            functionName = p == Math.Floor(p) && !double.IsInfinity(p)
+                ? $"{functionName}({((long)p).ToString(inv)})"
+                : $"{functionName}({p.ToString(inv)})";
+        }
+        else if (sentinel.Parameters is { Count: > 0 } ps)
+        {
+            functionName = $"{functionName}({string.Join(", ", ps.Select(x => x.ToString(inv)))})";
+        }
+
+        SqlExpression[] funcArgs = sentinel.ThirdArg is not null
+            ? [sentinel.StateColumn, sentinel.SecondArg!, sentinel.ThirdArg]
+            : sentinel.SecondArg is null
+                ? [sentinel.StateColumn]
+                : [sentinel.StateColumn, sentinel.SecondArg];
+        var merge = _sqlExpressionFactory.Function(
+            functionName,
+            funcArgs,
+            nullable: true,
+            argumentsPropagateNullability: Enumerable.Repeat(false, funcArgs.Length).ToArray(),
+            returnType);
+
+        // Wrap in a ClickHouse cast when the native ClickHouse return type
+        // differs from the user's declared CLR type. For scalars: countMerge /
+        // uniqMerge return UInt64 but the user may declare long. For arrays:
+        // quantilesTDigest returns Array(Float32) even with Float64 input,
+        // so a property declared as double[] must be cast or the driver's
+        // GetFieldValue<double[]> throws Single[] → Double[] InvalidCastException.
+        if (returnType.IsArray && returnType != typeof(byte[]))
+        {
+            var elementCh = ClickHouseElementTypeFor(returnType.GetElementType());
+            if (elementCh is not null)
+            {
+                return _sqlExpressionFactory.Function(
+                    "CAST",
+                    [merge, _sqlExpressionFactory.Constant($"Array({elementCh})")],
+                    nullable: true,
+                    argumentsPropagateNullability: [false, false],
+                    returnType);
+            }
+            return merge;
+        }
+        var castFn = ClickHouseCastFunctionFor(returnType);
+        return castFn is null
+            ? merge
+            : _sqlExpressionFactory.Function(
+                castFn,
+                [merge],
+                nullable: true,
+                argumentsPropagateNullability: [false],
+                returnType);
+    }
+
+    private static string? ClickHouseElementTypeFor(Type? clrElement) => clrElement?.Name switch
+    {
+        "Int64" => "Int64",
+        "Int32" => "Int32",
+        "Int16" => "Int16",
+        "SByte" => "Int8",
+        "UInt64" => "UInt64",
+        "UInt32" => "UInt32",
+        "UInt16" => "UInt16",
+        "Byte" => "UInt8",
+        "Single" => "Float32",
+        "Double" => "Float64",
+        "Boolean" => "UInt8",
+        "String" => "String",
+        _ => null,
+    };
+
+    private static string? ClickHouseCastFunctionFor(Type t)
+    {
+        var actual = Nullable.GetUnderlyingType(t) ?? t;
+        return actual switch
+        {
+            _ when actual == typeof(long) => "toInt64",
+            _ when actual == typeof(ulong) => "toUInt64",
+            _ when actual == typeof(int) => "toInt32",
+            _ when actual == typeof(uint) => "toUInt32",
+            _ when actual == typeof(short) => "toInt16",
+            _ when actual == typeof(ushort) => "toUInt16",
+            _ when actual == typeof(sbyte) => "toInt8",
+            _ when actual == typeof(byte) => "toUInt8",
+            _ when actual == typeof(double) => "toFloat64",
+            _ when actual == typeof(float) => "toFloat32",
+            _ => null,
+        };
     }
 }
 

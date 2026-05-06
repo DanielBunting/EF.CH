@@ -167,7 +167,7 @@ public class ComputedWithCodecContext : DbContext
             // MATERIALIZED with CODEC
             entity.Property(e => e.EventYear)
                 .HasMaterializedExpression("toYear(\"EventDate\")")
-                .HasCodec("Delta, ZSTD");
+                .HasCodec(c => c.Delta().ZSTD());
         });
     }
 }
@@ -484,7 +484,7 @@ public class ComputedColumnTests
 public class ComputedColumnIntegrationTests : IAsyncLifetime
 {
     private readonly ClickHouseContainer _container = new ClickHouseBuilder()
-        .WithImage("clickhouse/clickhouse-server:latest")
+        .WithImage("clickhouse/clickhouse-server:25.6")
         .Build();
 
     public async Task InitializeAsync()

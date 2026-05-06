@@ -74,6 +74,21 @@ public static class ClickHouseAnnotationNames
     public const string MaterializedViewSource = Prefix + "MaterializedViewSource";
 
     /// <summary>
+    /// Optional. Names of joined source tables (T2..Tn) for multi-source
+    /// materialized views. Used by the migrations dependency resolver to order
+    /// joined tables before the MV CREATE statement. Absence means a
+    /// single-source MV (the trigger source from MaterializedViewSource).
+    /// Value type: string[]
+    /// </summary>
+    public const string MaterializedViewJoinedSources = Prefix + "MaterializedViewJoinedSources";
+
+    /// <summary>
+    /// Optional ON CLUSTER clause for materialized views.
+    /// Value type: string
+    /// </summary>
+    public const string MaterializedViewOnCluster = Prefix + "MaterializedViewOnCluster";
+
+    /// <summary>
     /// The SELECT query for the materialized view.
     /// </summary>
     public const string MaterializedViewQuery = Prefix + "MaterializedViewQuery";
@@ -82,6 +97,71 @@ public static class ClickHouseAnnotationNames
     /// Whether to use POPULATE when creating the materialized view.
     /// </summary>
     public const string MaterializedViewPopulate = Prefix + "MaterializedViewPopulate";
+
+    /// <summary>
+    /// If true, <c>EnsureCreatedAsync</c> skips emitting this MV so the caller
+    /// can deploy it manually via <c>DatabaseFacade.CreateMaterializedViewAsync</c>
+    /// after the source is seeded (useful for POPULATE backfill).
+    /// </summary>
+    public const string MaterializedViewDeferred = Prefix + "MaterializedViewDeferred";
+
+    /// <summary>
+    /// Refresh kind for refreshable materialized views. Value: "EVERY" or "AFTER".
+    /// </summary>
+    public const string MaterializedViewRefreshKind = Prefix + "MaterializedViewRefreshKind";
+
+    /// <summary>
+    /// Refresh interval literal for refreshable materialized views (e.g. "5 MINUTE").
+    /// Presence of this annotation makes the entity a refreshable MV.
+    /// </summary>
+    public const string MaterializedViewRefreshInterval = Prefix + "MaterializedViewRefreshInterval";
+
+    /// <summary>
+    /// Optional OFFSET interval literal (e.g. "1 MINUTE").
+    /// </summary>
+    public const string MaterializedViewRefreshOffset = Prefix + "MaterializedViewRefreshOffset";
+
+    /// <summary>
+    /// Optional RANDOMIZE FOR jitter interval literal (e.g. "30 SECOND").
+    /// </summary>
+    public const string MaterializedViewRefreshRandomizeFor = Prefix + "MaterializedViewRefreshRandomizeFor";
+
+    /// <summary>
+    /// Optional DEPENDS ON list (entity names; resolved to table names at DDL time).
+    /// Value type: string[]
+    /// </summary>
+    public const string MaterializedViewRefreshDependsOn = Prefix + "MaterializedViewRefreshDependsOn";
+
+    /// <summary>
+    /// Whether to emit APPEND (refresh appends rows instead of atomic replace).
+    /// Value type: bool
+    /// </summary>
+    public const string MaterializedViewRefreshAppend = Prefix + "MaterializedViewRefreshAppend";
+
+    /// <summary>
+    /// Whether to emit EMPTY (skip the initial refresh on creation).
+    /// Value type: bool
+    /// </summary>
+    public const string MaterializedViewRefreshEmpty = Prefix + "MaterializedViewRefreshEmpty";
+
+    /// <summary>
+    /// Optional refresh-level SETTINGS map (e.g. refresh_retries=3).
+    /// Value type: IReadOnlyDictionary&lt;string,string&gt;
+    /// </summary>
+    public const string MaterializedViewRefreshSettings = Prefix + "MaterializedViewRefreshSettings";
+
+    /// <summary>
+    /// Optional TO &lt;target_table&gt; — when set, ENGINE clause is omitted and the
+    /// MV writes into an existing target table.
+    /// </summary>
+    public const string MaterializedViewRefreshTarget = Prefix + "MaterializedViewRefreshTarget";
+
+    /// <summary>
+    /// Marker prefix used to tag <c>Nested(...)</c> columns that opt into
+    /// parallel-array sub-column access. Combined with the navigation's member
+    /// name to form the full annotation key (e.g. <c>…NestedParallelAccess:Participants</c>).
+    /// </summary>
+    public const string NestedParallelAccess = Prefix + "NestedParallelAccess";
 
     #endregion
 
@@ -436,6 +516,13 @@ public static class ClickHouseAnnotationNames
     /// </summary>
     public const string DefaultExpression = Prefix + "DefaultExpression";
 
+    /// <summary>
+    /// EPHEMERAL column marker. Presence of the annotation (regardless of value)
+    /// marks the column as EPHEMERAL. The annotation value is the optional
+    /// default expression (null or empty string means "no default").
+    /// </summary>
+    public const string EphemeralExpression = Prefix + "EphemeralExpression";
+
     #endregion
 
     #region JSON Type
@@ -512,6 +599,31 @@ public static class ClickHouseAnnotationNames
 
     #endregion
 
+    #region External (integration) engines
+
+    /// <summary>
+    /// Serialised arguments (already-quoted ClickHouse literals, comma-joined) for
+    /// PostgreSQL / MySQL / Redis / ODBC engines — emitted verbatim inside
+    /// <c>ENGINE = Foo(args…)</c>.
+    /// </summary>
+    public const string ExternalEngineArguments = Prefix + "ExternalEngineArguments";
+
+    #endregion
+
+    #region KeeperMap Engine
+
+    /// <summary>
+    /// The root path in ClickHouse Keeper / ZooKeeper for the KeeperMap engine.
+    /// </summary>
+    public const string KeeperMapRootPath = Prefix + "KeeperMapRootPath";
+
+    /// <summary>
+    /// The optional per-shard key count limit for the KeeperMap engine.
+    /// </summary>
+    public const string KeeperMapKeysLimit = Prefix + "KeeperMapKeysLimit";
+
+    #endregion
+
     #region Parameterized Views
 
     /// <summary>
@@ -561,6 +673,59 @@ public static class ClickHouseAnnotationNames
     /// Value type: ParameterizedViewMetadataBase
     /// </summary>
     public const string ParameterizedViewMetadata = Prefix + "ParameterizedViewMetadata";
+
+    #endregion
+
+    #region Plain Views
+
+    /// <summary>
+    /// Marks this entity as a (non-parameterized, non-materialized) ClickHouse view.
+    /// Value type: bool
+    /// </summary>
+    public const string View = Prefix + "View";
+
+    /// <summary>
+    /// The view name in ClickHouse.
+    /// Value type: string
+    /// </summary>
+    public const string ViewName = Prefix + "ViewName";
+
+    /// <summary>
+    /// The full metadata for fluent view configuration (AsView / AsViewRaw).
+    /// Value type: ViewMetadataBase
+    /// </summary>
+    public const string ViewMetadata = Prefix + "ViewMetadata";
+
+    /// <summary>
+    /// Whether to emit IF NOT EXISTS in CREATE VIEW DDL.
+    /// Value type: bool
+    /// </summary>
+    public const string ViewIfNotExists = Prefix + "ViewIfNotExists";
+
+    /// <summary>
+    /// Whether to emit OR REPLACE in CREATE VIEW DDL.
+    /// Mutually exclusive with ViewIfNotExists.
+    /// Value type: bool
+    /// </summary>
+    public const string ViewOrReplace = Prefix + "ViewOrReplace";
+
+    /// <summary>
+    /// The cluster name for ON CLUSTER in CREATE / DROP VIEW DDL.
+    /// Value type: string
+    /// </summary>
+    public const string ViewCluster = Prefix + "ViewCluster";
+
+    /// <summary>
+    /// The schema (database) qualifier for the view.
+    /// Value type: string
+    /// </summary>
+    public const string ViewSchema = Prefix + "ViewSchema";
+
+    /// <summary>
+    /// If true, EnsureViewsAsync skips this view so the caller can deploy it manually.
+    /// Value type: bool
+    /// </summary>
+    public const string ViewDeferred = Prefix + "ViewDeferred";
 
     #endregion
 

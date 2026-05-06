@@ -1,3 +1,4 @@
+using EF.CH.Design.Internal;
 using EF.CH.Extensions;
 using EF.CH.Infrastructure;
 using EF.CH.Metadata;
@@ -7,7 +8,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Scaffolding;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging.Abstractions;
 using Testcontainers.ClickHouse;
 using Xunit;
 
@@ -16,7 +16,7 @@ namespace EF.CH.Tests.Migrations;
 public class ScaffoldingTests : IAsyncLifetime
 {
     private readonly ClickHouseContainer _container = new ClickHouseBuilder()
-        .WithImage("clickhouse/clickhouse-server:latest")
+        .WithImage("clickhouse/clickhouse-server:25.6")
         .Build();
 
     public async Task InitializeAsync()
@@ -416,17 +416,11 @@ public class ScaffoldingTests : IAsyncLifetime
         return new ScaffoldingTestContext(options);
     }
 
-    private ClickHouseDatabaseModelFactory CreateDatabaseModelFactory()
+    private static IDatabaseModelFactory CreateDatabaseModelFactory()
     {
         var services = new ServiceCollection();
-        services.AddEntityFrameworkClickHouse();
-
-        var serviceProvider = services.BuildServiceProvider();
-        var typeMappingSource = serviceProvider.GetRequiredService<IRelationalTypeMappingSource>();
-
-        return new ClickHouseDatabaseModelFactory(
-            NullLogger<ClickHouseDatabaseModelFactory>.Instance,
-            typeMappingSource);
+        new ClickHouseDesignTimeServices().ConfigureDesignTimeServices(services);
+        return services.BuildServiceProvider().GetRequiredService<IDatabaseModelFactory>();
     }
 
     #endregion

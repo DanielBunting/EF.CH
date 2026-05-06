@@ -42,7 +42,7 @@ public class AppDbContext : DbContext
         {
             entity.HasKey(e => e.Id);
             entity.UseMergeTree(e => new { e.Timestamp, e.EventType })
-                .HasPartitionByMonth(e => e.Timestamp);
+                .HasPartitionBy(e => e.Timestamp, PartitionGranularity.Month);
         });
     }
 }
@@ -73,7 +73,7 @@ var summary = await db.Events
 
 | Category | Highlights | Docs |
 |---|---|---|
-| **Engines** | 14 table engines: MergeTree, ReplacingMergeTree, SummingMergeTree, AggregatingMergeTree, CollapsingMergeTree, VersionedCollapsingMergeTree, Replicated variants, Distributed, Null | [docs/engines/](docs/engines/) |
+| **Engines** | 15 table engines: MergeTree, ReplacingMergeTree, SummingMergeTree, AggregatingMergeTree, CollapsingMergeTree, VersionedCollapsingMergeTree, Replicated variants, Distributed, Null, KeeperMap | [docs/engines/](docs/engines/) |
 | **Type System** | Arrays, Maps, Tuples, Nested, JSON, IPv4/IPv6, Enums, DateTime64 with timezones, LowCardinality, 40+ type mappings | [docs/types/](docs/types/) |
 | **Query Power** | FINAL, SAMPLE, PREWHERE, LimitBy, CTEs, ARRAY JOIN, ASOF JOIN, Window Functions, Set Operations, Interpolate, 22+ LINQ extensions | [docs/querying/](docs/querying/) |
 | **Analytics** | 66+ aggregate functions, materialized views, projections, aggregate combinators (-If, -Array, -State, -Merge) | [docs/functions/](docs/functions/), [docs/advanced/](docs/advanced/) |
@@ -159,6 +159,7 @@ dotnet build samples/QuickStartSample/
 | [MaterializedViewSample](samples/MaterializedViewSample/) | Materialized views with source and target tables |
 | [JoinSample](samples/JoinSample/) | ARRAY JOIN, ASOF JOIN for analytics and time-series |
 | [DeleteUpdateSample](samples/DeleteUpdateSample/) | Lightweight deletes, ALTER TABLE UPDATE strategies |
+| [IdentifierDefaultsSample](samples/IdentifierDefaultsSample/) | Server-generated IDs: `generateSerialID`, UUIDv4/v7, ULID, Snowflake |
 
 ### Advanced
 

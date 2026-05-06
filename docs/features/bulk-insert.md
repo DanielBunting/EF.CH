@@ -106,7 +106,7 @@ await context.BulkInsertAsync(events, options => options
 
 // Wait for async insert to complete
 await context.BulkInsertAsync(events, options => options
-    .WithAsyncInsert(wait: true));
+    .WaitForCompletion());
 ```
 
 Async insert buffers data on the server before writing to storage, which can improve throughput for high-frequency inserts.
@@ -331,7 +331,7 @@ var result = await context.BulkInsertAsync(events, options => options
     .WithBatchSize(25_000)
     .WithParallelism(4)
     .WithFormat(ClickHouseBulkInsertFormat.Values)
-    .WithAsyncInsert(wait: true)
+    .WaitForCompletion()
     .WithMaxInsertThreads(8)
     .WithTimeout(TimeSpan.FromMinutes(30))
     .WithProgressCallback(rows =>
@@ -358,7 +358,8 @@ Console.WriteLine($"Throughput: {result.RowsPerSecond:N0} rows/sec");
 |--------|-------------|---------|
 | `WithBatchSize(int)` | Rows per INSERT statement | 10,000 |
 | `WithFormat(format)` | Values or JsonEachRow | Values |
-| `WithAsyncInsert(wait)` | Enable async_insert mode | false |
+| `WithAsyncInsert()` | Enable async_insert mode (fire-and-forget) | false |
+| `WaitForCompletion()` | Enable async_insert and wait for the insert to complete | false |
 | `WithParallelism(int)` | Concurrent connections | 1 |
 | `WithMaxInsertThreads(int)` | ClickHouse insert threads | null |
 | `WithSetting(key, value)` | Custom ClickHouse setting | - |

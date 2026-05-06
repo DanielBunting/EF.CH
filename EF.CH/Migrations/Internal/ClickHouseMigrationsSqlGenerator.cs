@@ -3,6 +3,7 @@ using EF.CH.Configuration;
 using EF.CH.Dictionaries;
 using EF.CH.Infrastructure;
 using EF.CH.Metadata;
+using EF.CH.Metadata.Internal;
 using EF.CH.Migrations.Operations;
 using EF.CH.Projections;
 using EF.CH.Query.Internal;
@@ -186,11 +187,16 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         {
             case CreateTableOperation createOp:
                 // MVs and Dictionaries depend on their source tables
-                var sourceDep = GetSourceTableDependency(createOp, model);
-                if (!string.IsNullOrEmpty(sourceDep))
+                foreach (var src in GetSourceTableDependencies(createOp, model))
                 {
-                    deps.Add(sourceDep);
+                    deps.Add(src);
                 }
+                // Refreshable-MV explicit dependencies
+                var refreshDeps = GetAnnotation<string[]>(createOp, ClickHouseAnnotationNames.MaterializedViewRefreshDependsOn);
+                if (refreshDeps is { Length: > 0 })
+                    foreach (var d in refreshDeps) deps.Add(d);
+                var refreshTarget = GetAnnotation<string>(createOp, ClickHouseAnnotationNames.MaterializedViewRefreshTarget);
+                if (!string.IsNullOrEmpty(refreshTarget)) deps.Add(refreshTarget);
                 break;
 
             case CreateIndexOperation indexOp when !string.IsNullOrEmpty(indexOp.Table):
@@ -270,39 +276,49 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
     }
 
     /// <summary>
-    /// Gets the source table that a CreateTableOperation depends on, if any.
-    /// Materialized views depend on their source table.
-    /// Dictionaries sourced from ClickHouse tables depend on that table.
+    /// Gets the source tables that a CreateTableOperation depends on.
+    /// Materialized views depend on their trigger source AND any joined sources
+    /// (T2..Tn). Dictionaries sourced from ClickHouse tables depend on that table.
     /// </summary>
-    private string? GetSourceTableDependency(CreateTableOperation operation, IModel? model)
+    private IReadOnlyList<string> GetSourceTableDependencies(CreateTableOperation operation, IModel? model)
     {
+        var sources = new List<string>();
+
         // Get entity type for additional annotation lookup
         var entityType = model?.GetEntityTypes()
             .FirstOrDefault(e => e.GetTableName() == operation.Name
                               && (e.GetSchema() ?? model.GetDefaultSchema()) == operation.Schema);
 
-        // Check for materialized view source
+        // Materialized view trigger source (T1)
         var mvSource = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewSource)
                     ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewSource);
         if (!string.IsNullOrEmpty(mvSource))
         {
-            return mvSource;
+            sources.Add(mvSource!);
         }
 
-        // Check for dictionary source (only for ClickHouse-sourced dictionaries)
+        // Materialized view joined sources (T2..Tn)
+        var joined = GetAnnotation<string[]>(operation, ClickHouseAnnotationNames.MaterializedViewJoinedSources)
+                  ?? GetEntityAnnotation<string[]>(entityType, ClickHouseAnnotationNames.MaterializedViewJoinedSources);
+        if (joined is { Length: > 0 })
+        {
+            foreach (var j in joined)
+                if (!string.IsNullOrEmpty(j)) sources.Add(j);
+        }
+
+        // Dictionary source (only for ClickHouse-sourced dictionaries)
         var dictSource = GetAnnotation<string>(operation, ClickHouseAnnotationNames.DictionarySource)
                       ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.DictionarySource);
         var sourceProvider = GetAnnotation<string>(operation, ClickHouseAnnotationNames.DictionarySourceProvider)
                           ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.DictionarySourceProvider)
                           ?? "clickhouse";
 
-        // Only consider dependency if dictionary is sourced from a ClickHouse table
         if (!string.IsNullOrEmpty(dictSource) && sourceProvider == "clickhouse")
         {
-            return dictSource;
+            sources.Add(dictSource!);
         }
 
-        return null;
+        return sources;
     }
 
     /// <summary>
@@ -334,13 +350,45 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             return;
         }
 
-        var isMaterializedView = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.MaterializedView)
-                              ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.MaterializedView)
-                              ?? false;
+        // Plain views and parameterized views are emitted by the post-pass in
+        // ClickHouseDatabaseCreator (and by EnsureViewsAsync / EnsureParameterizedViewsAsync
+        // for ad-hoc creation). The differ shouldn't produce a CreateTableOperation for
+        // ToView-mapped entities, but suppress it defensively in case any path slips through.
+        var isView = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.View)
+                  ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.View)
+                  ?? false;
+        if (isView)
+            return;
 
-        if (isMaterializedView)
+        var isParamView = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.ParameterizedView)
+                       ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.ParameterizedView)
+                       ?? false;
+        if (isParamView)
+            return;
+
+        var deferredMv = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.MaterializedViewDeferred)
+                      ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.MaterializedViewDeferred)
+                      ?? false;
+        var isMaterializedView = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.MaterializedView)
+                                    ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.MaterializedView)
+                                    ?? false;
+
+        // Deferred MV: skip both the MV creation AND the base-table creation. The caller
+        // is responsible for issuing CREATE MATERIALIZED VIEW … POPULATE via
+        // DatabaseFacade.CreateMaterializedViewAsync<T>().
+        if (deferredMv && isMaterializedView)
         {
-            GenerateMaterializedView(operation, entityType, model, builder, terminate);
+            return;
+        }
+
+        if (!deferredMv && isMaterializedView)
+        {
+            var refreshInterval = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshInterval)
+                               ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshInterval);
+            if (!string.IsNullOrEmpty(refreshInterval))
+                GenerateRefreshableMaterializedView(operation, entityType, model, builder, terminate);
+            else
+                GenerateMaterializedView(operation, entityType, model, builder, terminate);
             return;
         }
 
@@ -452,11 +500,18 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         if (string.IsNullOrEmpty(viewQuery))
         {
             throw new InvalidOperationException(
-                $"Materialized view '{operation.Name}' must have a view query defined via AsMaterializedViewRaw() or AsMaterializedView().");
+                $"Materialized view '{operation.Name}' must have a view query defined via modelBuilder.MaterializedView<T>().DefinedAsRaw(...) or .DefinedAs(query).");
         }
 
         // Get ON CLUSTER clause
         var onClusterClause = GetOnClusterClause(operation.Name, operation.Schema, entityType, model, operation);
+
+        // TO <target> takes priority over ENGINE — when set, the MV writes
+        // into an existing target table and skips its own engine clause.
+        // This conditional was previously refreshable-only; lift here so
+        // ToTarget<T>() works on non-refreshable MVs too.
+        var target = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshTarget)
+                  ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshTarget);
 
         builder
             .Append("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
@@ -465,8 +520,15 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
 
         builder.AppendLine();
 
-        // Add ENGINE clause (materialized views need storage engine too)
-        GenerateEngineClauseForView(operation, entityType, model, builder);
+        if (!string.IsNullOrEmpty(target))
+        {
+            builder.Append("TO ").Append(Dependencies.SqlGenerationHelper.DelimitIdentifier(target!));
+        }
+        else
+        {
+            // Add ENGINE clause (materialized views need storage engine too)
+            GenerateEngineClauseForView(operation, entityType, model, builder);
+        }
 
         // POPULATE clause - backfills existing data from source table
         if (populate)
@@ -485,6 +547,143 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             builder.AppendLine(Dependencies.SqlGenerationHelper.StatementTerminator);
             EndStatement(builder);
         }
+    }
+
+    /// <summary>
+    /// Generates CREATE MATERIALIZED VIEW … REFRESH … AS … for a refreshable MV.
+    /// </summary>
+    private void GenerateRefreshableMaterializedView(
+        CreateTableOperation operation,
+        IEntityType? entityType,
+        IModel? model,
+        MigrationCommandListBuilder builder,
+        bool terminate)
+    {
+        var viewQuery = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewQuery)
+                     ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewQuery);
+
+        if (string.IsNullOrEmpty(viewQuery) && entityType != null && model != null)
+            viewQuery = TranslateMaterializedViewExpression(entityType, model);
+
+        if (string.IsNullOrEmpty(viewQuery))
+        {
+            throw new InvalidOperationException(
+                $"Refreshable materialized view '{operation.Name}' must have a view query defined " +
+                $"via modelBuilder.MaterializedView<T>()...RefreshEvery(...) or .RefreshAfter(...).");
+        }
+
+        var kind = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshKind)
+                ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshKind)
+                ?? "EVERY";
+        var interval = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshInterval)
+                    ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshInterval)
+                    ?? throw new InvalidOperationException(
+                        $"Refreshable materialized view '{operation.Name}' is missing a refresh interval.");
+        var offset = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshOffset)
+                  ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshOffset);
+        var randomize = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshRandomizeFor)
+                     ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshRandomizeFor);
+        var dependsOn = GetAnnotation<string[]>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshDependsOn)
+                     ?? GetEntityAnnotation<string[]>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshDependsOn);
+        var append = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshAppend)
+                  ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshAppend)
+                  ?? false;
+        var empty = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshEmpty)
+                 ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshEmpty)
+                 ?? false;
+        var settings = GetAnnotation<IReadOnlyDictionary<string, string>>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshSettings)
+                    ?? GetEntityAnnotation<IReadOnlyDictionary<string, string>>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshSettings);
+        var target = GetAnnotation<string>(operation, ClickHouseAnnotationNames.MaterializedViewRefreshTarget)
+                  ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewRefreshTarget);
+
+        var onClusterClause = GetOnClusterClause(operation.Name, operation.Schema, entityType, model, operation);
+        var helper = Dependencies.SqlGenerationHelper;
+
+        builder
+            .Append("CREATE MATERIALIZED VIEW IF NOT EXISTS ")
+            .Append(helper.DelimitIdentifier(operation.Name, operation.Schema))
+            .Append(onClusterClause);
+
+        builder.AppendLine();
+        builder.Append("REFRESH ").Append(kind).Append(" ").Append(interval);
+        if (!string.IsNullOrEmpty(offset))
+            builder.Append(" OFFSET ").Append(offset);
+        if (!string.IsNullOrEmpty(randomize))
+            builder.Append(" RANDOMIZE FOR ").Append(randomize);
+
+        if (dependsOn is { Length: > 0 })
+        {
+            builder.AppendLine();
+            builder.Append("DEPENDS ON ");
+            for (int i = 0; i < dependsOn.Length; i++)
+            {
+                if (i > 0) builder.Append(", ");
+                builder.Append(ResolveDependencyName(dependsOn[i], model, helper));
+            }
+        }
+
+        if (append)
+        {
+            builder.AppendLine();
+            builder.Append("APPEND");
+        }
+
+        if (!string.IsNullOrEmpty(target))
+        {
+            builder.AppendLine();
+            builder.Append("TO ").Append(helper.DelimitIdentifier(target));
+        }
+        else
+        {
+            builder.AppendLine();
+            GenerateEngineClauseForView(operation, entityType, model, builder);
+        }
+
+        if (empty)
+        {
+            builder.AppendLine();
+            builder.Append("EMPTY");
+        }
+
+        if (settings is { Count: > 0 })
+        {
+            builder.AppendLine();
+            builder.Append("SETTINGS ");
+            var first = true;
+            foreach (var kv in settings)
+            {
+                if (!first) builder.Append(", ");
+                builder.Append(kv.Key).Append(" = ").Append(kv.Value);
+                first = false;
+            }
+        }
+
+        builder.AppendLine();
+        builder.Append("AS ");
+        builder.Append(viewQuery);
+
+        if (terminate)
+        {
+            builder.AppendLine(helper.StatementTerminator);
+            EndStatement(builder);
+        }
+    }
+
+    /// <summary>
+    /// Resolve a DEPENDS ON entry that may be either an entity CLR/short name or a table name.
+    /// </summary>
+    private static string ResolveDependencyName(string entry, IModel? model, Microsoft.EntityFrameworkCore.Storage.ISqlGenerationHelper helper)
+    {
+        if (model is not null)
+        {
+            var match = model.GetEntityTypes().FirstOrDefault(e =>
+                string.Equals(e.ShortName(), entry, StringComparison.Ordinal) ||
+                string.Equals(e.Name, entry, StringComparison.Ordinal));
+            var table = match?.GetTableName();
+            if (!string.IsNullOrEmpty(table))
+                return helper.DelimitIdentifier(table!, match!.GetSchema());
+        }
+        return helper.DelimitIdentifier(entry);
     }
 
     /// <summary>
@@ -879,7 +1078,7 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
     {
         var engine = GetAnnotation<string>(operation, ClickHouseAnnotationNames.Engine)
                   ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.Engine)
-                  ?? "MergeTree";
+                  ?? ClickHouseEngineNames.MergeTree;
         var orderBy = GetAnnotation<string[]>(operation, ClickHouseAnnotationNames.OrderBy)
                    ?? GetEntityAnnotation<string[]>(entityType, ClickHouseAnnotationNames.OrderBy);
         var partitionBy = GetAnnotation<string>(operation, ClickHouseAnnotationNames.PartitionBy)
@@ -909,27 +1108,37 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         var distributedPolicy = GetAnnotation<string>(operation, ClickHouseAnnotationNames.DistributedPolicyName)
                              ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.DistributedPolicyName);
 
+        var externalEngineArgs = GetAnnotation<string>(operation, ClickHouseAnnotationNames.ExternalEngineArguments)
+                              ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.ExternalEngineArguments);
+
         builder.Append("ENGINE = ");
 
         // Generate engine with parameters
         switch (engine)
         {
-            case "ReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn) && !string.IsNullOrEmpty(isDeletedColumn):
+            case ClickHouseEngineNames.PostgreSQL
+              or ClickHouseEngineNames.MySQL
+              or ClickHouseEngineNames.Redis
+              or ClickHouseEngineNames.ODBC when !string.IsNullOrEmpty(externalEngineArgs):
+                builder.Append($"{engine}({externalEngineArgs})");
+                break;
+
+            case ClickHouseEngineNames.ReplacingMergeTree when !string.IsNullOrEmpty(versionColumn) && !string.IsNullOrEmpty(isDeletedColumn):
                 // ReplacingMergeTree(version, is_deleted) - ClickHouse 23.2+
-                builder.Append($"ReplacingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(isDeletedColumn)})");
+                builder.Append($"{ClickHouseEngineNames.ReplacingMergeTree}({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(isDeletedColumn)})");
                 break;
-            case "ReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"ReplacingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
+            case ClickHouseEngineNames.ReplacingMergeTree when !string.IsNullOrEmpty(versionColumn):
+                builder.Append($"{ClickHouseEngineNames.ReplacingMergeTree}({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
                 break;
-            case "CollapsingMergeTree" when !string.IsNullOrEmpty(signColumn):
-                builder.Append($"CollapsingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)})");
+            case ClickHouseEngineNames.CollapsingMergeTree when !string.IsNullOrEmpty(signColumn):
+                builder.Append($"{ClickHouseEngineNames.CollapsingMergeTree}({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)})");
                 break;
-            case "VersionedCollapsingMergeTree" when !string.IsNullOrEmpty(signColumn) && !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"VersionedCollapsingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
+            case ClickHouseEngineNames.VersionedCollapsingMergeTree when !string.IsNullOrEmpty(signColumn) && !string.IsNullOrEmpty(versionColumn):
+                builder.Append($"{ClickHouseEngineNames.VersionedCollapsingMergeTree}({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
                 break;
 
             // Distributed engine
-            case "Distributed":
+            case ClickHouseEngineNames.Distributed:
                 builder.Append("Distributed(");
                 builder.Append($"'{distributedCluster?.Replace("'", "''")}'");
                 builder.Append(", ");
@@ -954,7 +1163,7 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
 
             default:
                 builder.Append(engine);
-                if (engine.EndsWith("MergeTree", StringComparison.OrdinalIgnoreCase))
+                if (ClickHouseEngineNames.IsMergeTreeFamily(engine))
                 {
                     builder.Append("()");
                 }
@@ -976,7 +1185,7 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             builder.Append(string.Join(", ", orderBy.Select(c => Dependencies.SqlGenerationHelper.DelimitIdentifier(c))));
             builder.Append(")");
         }
-        else if (engine.EndsWith("MergeTree", StringComparison.OrdinalIgnoreCase))
+        else if (ClickHouseEngineNames.IsMergeTreeFamily(engine))
         {
             // Default ORDER BY tuple() for views without explicit ordering
             builder.AppendLine();
@@ -1024,7 +1233,7 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         // Get engine from annotations or default to MergeTree
         var engine = GetAnnotation<string>(operation, ClickHouseAnnotationNames.Engine)
                   ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.Engine)
-                  ?? "MergeTree";
+                  ?? ClickHouseEngineNames.MergeTree;
         var orderBy = GetAnnotation<string[]>(operation, ClickHouseAnnotationNames.OrderBy)
                    ?? GetEntityAnnotation<string[]>(entityType, ClickHouseAnnotationNames.OrderBy);
         var partitionBy = GetAnnotation<string>(operation, ClickHouseAnnotationNames.PartitionBy)
@@ -1056,14 +1265,29 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         var distributedPolicy = GetAnnotation<string>(operation, ClickHouseAnnotationNames.DistributedPolicyName)
                              ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.DistributedPolicyName);
 
+        // KeeperMap engine parameters
+        var keeperMapRootPath = GetAnnotation<string>(operation, ClickHouseAnnotationNames.KeeperMapRootPath)
+                             ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.KeeperMapRootPath);
+        var keeperMapKeysLimit = GetAnnotation<ulong?>(operation, ClickHouseAnnotationNames.KeeperMapKeysLimit)
+                              ?? GetEntityAnnotation<ulong?>(entityType, ClickHouseAnnotationNames.KeeperMapKeysLimit);
+        var isKeeperMap = string.Equals(engine, ClickHouseEngineNames.KeeperMap, StringComparison.OrdinalIgnoreCase);
+
+        // External integration engine arguments (PostgreSQL/MySQL/Redis/ODBC).
+        var externalEngineArgs = GetAnnotation<string>(operation, ClickHouseAnnotationNames.ExternalEngineArguments)
+                              ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.ExternalEngineArguments);
+
         builder.AppendLine();
         builder.Append("ENGINE = ");
 
-        // Check if this is a replicated engine
-        var isReplicated = engine.StartsWith("Replicated", StringComparison.OrdinalIgnoreCase);
+        // Replication is a property of the engine (driven by the IsReplicated annotation),
+        // not a distinct engine type — the engine annotation always holds the base name
+        // (e.g. "ReplacingMergeTree"); we prepend the "Replicated" prefix and the ZK args
+        // here when the flag is set.
+        var isReplicated = GetAnnotation<bool?>(operation, ClickHouseAnnotationNames.IsReplicated)
+                        ?? GetEntityAnnotation<bool?>(entityType, ClickHouseAnnotationNames.IsReplicated)
+                        ?? false;
         var extension = GetOptionsExtension();
 
-        // Get replication parameters for replicated engines
         string? replicationPath = null;
         string? replicaName = null;
         if (isReplicated)
@@ -1072,52 +1296,45 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             replicaName = GetReplicaName(entityType, extension);
         }
 
+        var quotedVersion = string.IsNullOrEmpty(versionColumn)
+            ? null
+            : Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn);
+        var quotedIsDeleted = string.IsNullOrEmpty(isDeletedColumn)
+            ? null
+            : Dependencies.SqlGenerationHelper.DelimitIdentifier(isDeletedColumn);
+        var quotedSign = string.IsNullOrEmpty(signColumn)
+            ? null
+            : Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn);
+
         // Generate engine with parameters
         switch (engine)
         {
-            // Replicated engines
-            case "ReplicatedReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn) && !string.IsNullOrEmpty(isDeletedColumn):
-                builder.Append($"ReplicatedReplacingMergeTree({replicationPath}, {replicaName}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(isDeletedColumn)})");
-                break;
-            case "ReplicatedReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"ReplicatedReplacingMergeTree({replicationPath}, {replicaName}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
-                break;
-            case "ReplicatedReplacingMergeTree":
-                builder.Append($"ReplicatedReplacingMergeTree({replicationPath}, {replicaName})");
-                break;
-            case "ReplicatedCollapsingMergeTree" when !string.IsNullOrEmpty(signColumn):
-                builder.Append($"ReplicatedCollapsingMergeTree({replicationPath}, {replicaName}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)})");
-                break;
-            case "ReplicatedVersionedCollapsingMergeTree" when !string.IsNullOrEmpty(signColumn) && !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"ReplicatedVersionedCollapsingMergeTree({replicationPath}, {replicaName}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
-                break;
-            case "ReplicatedMergeTree":
-                builder.Append($"ReplicatedMergeTree({replicationPath}, {replicaName})");
-                break;
-            case "ReplicatedSummingMergeTree":
-                builder.Append($"ReplicatedSummingMergeTree({replicationPath}, {replicaName})");
-                break;
-            case "ReplicatedAggregatingMergeTree":
-                builder.Append($"ReplicatedAggregatingMergeTree({replicationPath}, {replicaName})");
+            // External integration engines — emit the already-quoted arg list verbatim.
+            case ClickHouseEngineNames.PostgreSQL
+              or ClickHouseEngineNames.MySQL
+              or ClickHouseEngineNames.Redis
+              or ClickHouseEngineNames.ODBC when !string.IsNullOrEmpty(externalEngineArgs):
+                builder.Append($"{engine}({externalEngineArgs})");
                 break;
 
-            // Non-replicated engines
-            case "ReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn) && !string.IsNullOrEmpty(isDeletedColumn):
-                // ReplacingMergeTree(version, is_deleted) - ClickHouse 23.2+
-                builder.Append($"ReplacingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(isDeletedColumn)})");
+            // MergeTree family — engine-specific arg lists. Replication is applied uniformly
+            // by AppendMergeTreeFamilyEngine: it prepends "Replicated" and the ZK args when
+            // isReplicated is true.
+            case ClickHouseEngineNames.ReplacingMergeTree when quotedVersion is not null && quotedIsDeleted is not null:
+                AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, $"{quotedVersion}, {quotedIsDeleted}");
                 break;
-            case "ReplacingMergeTree" when !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"ReplacingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
+            case ClickHouseEngineNames.ReplacingMergeTree when quotedVersion is not null:
+                AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, quotedVersion);
                 break;
-            case "CollapsingMergeTree" when !string.IsNullOrEmpty(signColumn):
-                builder.Append($"CollapsingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)})");
+            case ClickHouseEngineNames.CollapsingMergeTree when quotedSign is not null:
+                AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, quotedSign);
                 break;
-            case "VersionedCollapsingMergeTree" when !string.IsNullOrEmpty(signColumn) && !string.IsNullOrEmpty(versionColumn):
-                builder.Append($"VersionedCollapsingMergeTree({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
+            case ClickHouseEngineNames.VersionedCollapsingMergeTree when quotedSign is not null && quotedVersion is not null:
+                AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, $"{quotedSign}, {quotedVersion}");
                 break;
 
             // Distributed engine
-            case "Distributed":
+            case ClickHouseEngineNames.Distributed:
                 builder.Append("Distributed(");
                 builder.Append($"'{distributedCluster?.Replace("'", "''")}'");
                 builder.Append(", ");
@@ -1140,31 +1357,42 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                 builder.Append(")");
                 break;
 
+            // KeeperMap engine
+            case ClickHouseEngineNames.KeeperMap:
+                builder.Append($"KeeperMap('{keeperMapRootPath?.Replace("'", "''")}'");
+                if (keeperMapKeysLimit.HasValue)
+                    builder.Append($", {keeperMapKeysLimit.Value}");
+                builder.Append(")");
+                break;
+
             default:
-                builder.Append(engine);
-                if (engine.EndsWith("MergeTree", StringComparison.OrdinalIgnoreCase))
+                if (ClickHouseEngineNames.IsMergeTreeFamily(engine))
                 {
-                    builder.Append("()");
+                    AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, engineSpecificArgs: null);
+                }
+                else
+                {
+                    builder.Append(engine);
                 }
                 break;
         }
 
         // PARTITION BY
-        if (!string.IsNullOrEmpty(partitionBy))
+        if (!isKeeperMap && !string.IsNullOrEmpty(partitionBy))
         {
             builder.AppendLine();
             builder.Append($"PARTITION BY {partitionBy}");
         }
 
         // ORDER BY (required for MergeTree family)
-        if (orderBy is { Length: > 0 })
+        if (!isKeeperMap && orderBy is { Length: > 0 })
         {
             builder.AppendLine();
             builder.Append("ORDER BY (");
             builder.Append(string.Join(", ", orderBy.Select(c => Dependencies.SqlGenerationHelper.DelimitIdentifier(c))));
             builder.Append(")");
         }
-        else if (engine.EndsWith("MergeTree", StringComparison.OrdinalIgnoreCase))
+        else if (!isKeeperMap && ClickHouseEngineNames.IsMergeTreeFamily(engine))
         {
             // Default ORDER BY using primary key columns
             var pkColumns = operation.PrimaryKey?.Columns;
@@ -1193,14 +1421,14 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         }
 
         // SAMPLE BY
-        if (!string.IsNullOrEmpty(sampleBy))
+        if (!isKeeperMap && !string.IsNullOrEmpty(sampleBy))
         {
             builder.AppendLine();
             builder.Append($"SAMPLE BY {sampleBy}");
         }
 
         // TTL
-        if (!string.IsNullOrEmpty(ttl))
+        if (!isKeeperMap && !string.IsNullOrEmpty(ttl))
         {
             builder.AppendLine();
             builder.Append($"TTL {ttl}");
@@ -1377,13 +1605,23 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             builder.Append(columnType);
         }
 
-        // Check for MATERIALIZED / ALIAS / DEFAULT expression (mutually exclusive)
-        // These take precedence over operation.DefaultValue and operation.DefaultValueSql
+        // Check for MATERIALIZED / ALIAS / DEFAULT / EPHEMERAL expression (mutually exclusive).
+        // These take precedence over operation.DefaultValue and operation.DefaultValueSql.
         var materializedExpr = GetPropertyMaterializedExpression(model, operation.Schema, operation.Table, operation.Name);
         var aliasExpr = GetPropertyAliasExpression(model, operation.Schema, operation.Table, operation.Name);
         var defaultExpr = GetPropertyDefaultExpression(model, operation.Schema, operation.Table, operation.Name);
+        var ephemeral = GetPropertyEphemeralConfig(model, operation.Schema, operation.Table, operation.Name);
 
-        if (!string.IsNullOrEmpty(materializedExpr))
+        if (ephemeral.IsEphemeral)
+        {
+            builder.Append(" EPHEMERAL");
+            if (!string.IsNullOrEmpty(ephemeral.DefaultExpression))
+            {
+                builder.Append(" ");
+                builder.Append(ephemeral.DefaultExpression);
+            }
+        }
+        else if (!string.IsNullOrEmpty(materializedExpr))
         {
             builder.Append(" MATERIALIZED ");
             builder.Append(materializedExpr);
@@ -1612,6 +1850,37 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
     }
 
     /// <summary>
+    /// Gets whether a property is EPHEMERAL and the optional default expression.
+    /// An EPHEMERAL column is marked solely by the presence of the annotation;
+    /// a null or empty value means "no default expression".
+    /// </summary>
+    private static (bool IsEphemeral, string? DefaultExpression) GetPropertyEphemeralConfig(
+        IModel? model, string? schema, string table, string columnName)
+    {
+        if (model == null)
+            return (false, null);
+
+        var entityType = model.GetEntityTypes()
+            .FirstOrDefault(e => e.GetTableName() == table
+                              && (e.GetSchema() ?? model.GetDefaultSchema()) == schema);
+
+        if (entityType == null)
+            return (false, null);
+
+        var property = entityType.GetProperties()
+            .FirstOrDefault(p => (p.GetColumnName() ?? p.Name) == columnName);
+
+        if (property == null)
+            return (false, null);
+
+        var annotation = property.FindAnnotation(ClickHouseAnnotationNames.EphemeralExpression);
+        if (annotation is null)
+            return (false, null);
+
+        return (true, annotation.Value as string);
+    }
+
+    /// <summary>
     /// Throws NotSupportedException - ClickHouse doesn't support foreign keys.
     /// </summary>
     protected override void Generate(
@@ -1662,15 +1931,36 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
     }
 
     /// <summary>
-    /// Throws NotSupportedException for renaming columns.
-    /// ClickHouse doesn't support RENAME COLUMN.
+    /// Generates <c>ALTER TABLE ... RENAME COLUMN ... TO ...</c>. Supported on
+    /// MergeTree-family engines from ClickHouse 22.4 onwards. For engines that
+    /// do not support RENAME COLUMN (e.g. <c>Memory</c>, some <c>Log</c> family
+    /// engines, integration engines) the server returns a clear error at apply
+    /// time — we do not pre-validate the engine here because the migrations sql
+    /// generator does not always have a populated model and the server's error
+    /// message is itself accurate.
     /// </summary>
     protected override void Generate(
         RenameColumnOperation operation,
         IModel? model,
         MigrationCommandListBuilder builder)
     {
-        throw ClickHouseUnsupportedOperationException.RenameColumn(operation.Table, operation.Name);
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(builder);
+
+        var qualifiedTable = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Table, operation.Schema);
+        var oldColumn = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Name);
+        var newColumn = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.NewName ?? operation.Name);
+
+        builder
+            .Append("ALTER TABLE ")
+            .Append(qualifiedTable)
+            .Append(" RENAME COLUMN ")
+            .Append(oldColumn)
+            .Append(" TO ")
+            .Append(newColumn)
+            .AppendLine(Dependencies.SqlGenerationHelper.StatementTerminator);
+
+        EndStatement(builder);
     }
 
     /// <summary>
@@ -1811,9 +2101,18 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         var tableName = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Table, operation.Schema);
         var indexName = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Name);
 
+        // Resolve cluster annotation. Without ON CLUSTER, ALTER TABLE ADD INDEX
+        // only applies to the local replica — silent replication divergence on
+        // multi-replica clusters.
+        var entityType = model?.GetEntityTypes().FirstOrDefault(e =>
+            e.GetTableName() == operation.Table
+            && (e.GetSchema() ?? model.GetDefaultSchema()) == operation.Schema);
+        var onClusterClause = GetOnClusterClause(operation.Table, operation.Schema, entityType, model, operation);
+
         builder
             .Append("ALTER TABLE ")
             .Append(tableName)
+            .Append(onClusterClause)
             .Append(" ADD INDEX IF NOT EXISTS ")
             .Append(indexName)
             .Append(" (");
@@ -1943,45 +2242,23 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
 
     /// <summary>
     /// Translates a stored LINQ expression to ClickHouse SQL for materialized views.
+    /// The translator now accepts any-arity lambdas directly — no reflective
+    /// generic-method dispatch and no <c>TargetInvocationException</c> unwrapping.
     /// </summary>
     private static string? TranslateMaterializedViewExpression(IEntityType entityType, IModel model)
     {
         const string expressionAnnotation = "ClickHouse:MaterializedViewExpression";
 
-        var annotation = entityType.FindAnnotation(expressionAnnotation);
-        if (annotation?.Value is not LambdaExpression expression)
+        if (entityType.FindAnnotation(expressionAnnotation)?.Value is not LambdaExpression expression)
             return null;
 
         var sourceTableName = GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.MaterializedViewSource);
         if (string.IsNullOrEmpty(sourceTableName))
             return null;
 
-        // Get the source and result types from the expression
-        var funcType = expression.Type;
-        if (!funcType.IsGenericType || funcType.GetGenericTypeDefinition() != typeof(Func<,>))
-            return null;
-
-        var genericArgs = funcType.GetGenericArguments();
-        // genericArgs[0] = IQueryable<TSource>, genericArgs[1] = IQueryable<TResult>
-        var sourceQueryableType = genericArgs[0];
-        var resultQueryableType = genericArgs[1];
-
-        if (!sourceQueryableType.IsGenericType || !resultQueryableType.IsGenericType)
-            return null;
-
-        var sourceType = sourceQueryableType.GetGenericArguments()[0];
-
-        // Create the translator and translate the expression
-        var translator = new MaterializedViewSqlTranslator(model, sourceTableName);
-
-        // Use reflection to call the generic Translate method
-        var translateMethod = typeof(MaterializedViewSqlTranslator)
-            .GetMethod(nameof(MaterializedViewSqlTranslator.Translate))!
-            .MakeGenericMethod(sourceType, entityType.ClrType);
-
         try
         {
-            return (string?)translateMethod.Invoke(translator, [expression]);
+            return new MaterializedViewSqlTranslator(model, sourceTableName).Translate(expression);
         }
         catch (Exception ex)
         {
@@ -2010,10 +2287,45 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             case MaterializeProjectionOperation materializeProjection:
                 Generate(materializeProjection, model, builder);
                 break;
+            case ModifyRefreshOperation modifyRefresh:
+                Generate(modifyRefresh, model, builder);
+                break;
             default:
                 base.Generate(operation, model, builder);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Generates ALTER TABLE … MODIFY REFRESH … for a refreshable MV schedule change.
+    /// </summary>
+    protected virtual void Generate(
+        ModifyRefreshOperation operation,
+        IModel? model,
+        MigrationCommandListBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(builder);
+
+        var helper = Dependencies.SqlGenerationHelper;
+        builder.Append("ALTER TABLE ");
+        builder.Append(helper.DelimitIdentifier(operation.Name, operation.Schema));
+        builder.Append(" MODIFY REFRESH ").Append(operation.Kind).Append(" ").Append(operation.Interval);
+        if (!string.IsNullOrEmpty(operation.Offset))
+            builder.Append(" OFFSET ").Append(operation.Offset);
+        if (!string.IsNullOrEmpty(operation.RandomizeFor))
+            builder.Append(" RANDOMIZE FOR ").Append(operation.RandomizeFor);
+        if (operation.DependsOn is { Length: > 0 })
+        {
+            builder.Append(" DEPENDS ON ");
+            for (int i = 0; i < operation.DependsOn.Length; i++)
+            {
+                if (i > 0) builder.Append(", ");
+                builder.Append(ResolveDependencyName(operation.DependsOn[i], model, helper));
+            }
+        }
+        builder.AppendLine(helper.StatementTerminator);
+        EndStatement(builder);
     }
 
     #region Projection Operations
@@ -2033,8 +2345,17 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             operation.Table, operation.Schema);
         var projectionName = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Name);
 
+        // Resolve cluster annotation. Without ON CLUSTER the projection only
+        // applies to one replica — silent replication divergence on multi-
+        // replica clusters.
+        var entityType = model?.GetEntityTypes().FirstOrDefault(e =>
+            e.GetTableName() == operation.Table
+            && (e.GetSchema() ?? model.GetDefaultSchema()) == operation.Schema);
+        var onClusterClause = GetOnClusterClause(operation.Table, operation.Schema, entityType, model, operation);
+
         builder.Append("ALTER TABLE ");
         builder.Append(tableName);
+        builder.Append(onClusterClause);
         builder.Append(" ADD PROJECTION IF NOT EXISTS ");
         builder.Append(projectionName);
         builder.Append(" (");
@@ -2048,6 +2369,7 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         {
             builder.Append("ALTER TABLE ");
             builder.Append(tableName);
+            builder.Append(onClusterClause);
             builder.Append(" MATERIALIZE PROJECTION ");
             builder.Append(projectionName);
             builder.AppendLine(Dependencies.SqlGenerationHelper.StatementTerminator);
@@ -2167,8 +2489,19 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             return string.Empty;
         }
 
-        return $" ON CLUSTER {Dependencies.SqlGenerationHelper.DelimitIdentifier(clusterName)}";
+        return $" ON CLUSTER {FormatClusterName(clusterName)}";
     }
+
+    /// <summary>
+    /// Formats a cluster name for <c>ON CLUSTER</c>. Macro references such as
+    /// <c>{cluster}</c> are emitted as single-quoted string literals so that
+    /// ClickHouse expands them from the server's <c>&lt;macros&gt;</c> config.
+    /// Literal cluster names are emitted as delimited identifiers.
+    /// </summary>
+    private string FormatClusterName(string clusterName)
+        => ClickHouseClusterMacros.ContainsMacro(clusterName)
+            ? $"'{clusterName.Replace("'", "''")}'"
+            : Dependencies.SqlGenerationHelper.DelimitIdentifier(clusterName);
 
     /// <summary>
     /// Gets the cluster name for an entity type.
@@ -2195,6 +2528,36 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
 
         // 3. Default cluster from extension
         return extension?.ClusterName;
+    }
+
+    /// <summary>
+    /// Emits an <c>ENGINE = …</c> clause for a MergeTree-family engine,
+    /// applying the <c>Replicated</c> prefix and ZooKeeper / replica name
+    /// arguments uniformly when <paramref name="isReplicated"/> is true.
+    /// </summary>
+    private static void AppendMergeTreeFamilyEngine(
+        MigrationCommandListBuilder builder,
+        string baseEngine,
+        bool isReplicated,
+        string? replicationPath,
+        string? replicaName,
+        string? engineSpecificArgs)
+    {
+        if (isReplicated)
+        {
+            var args = engineSpecificArgs is null
+                ? $"{replicationPath}, {replicaName}"
+                : $"{replicationPath}, {replicaName}, {engineSpecificArgs}";
+            builder.Append($"Replicated{baseEngine}({args})");
+        }
+        else if (engineSpecificArgs is not null)
+        {
+            builder.Append($"{baseEngine}({engineSpecificArgs})");
+        }
+        else
+        {
+            builder.Append($"{baseEngine}()");
+        }
     }
 
     /// <summary>

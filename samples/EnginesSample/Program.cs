@@ -9,9 +9,10 @@
 using EF.CH.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.ClickHouse;
+using EF.CH.Metadata;
 
 var container = new ClickHouseBuilder()
-    .WithImage("clickhouse/clickhouse-server:latest")
+    .WithImage("clickhouse/clickhouse-server:25.6")
     .Build();
 
 Console.WriteLine("Starting ClickHouse container...");
@@ -179,7 +180,7 @@ static async Task DemoSummingMergeTree(string connectionString)
     Console.WriteLine($"Inserted {counters.Count} counter increments.");
 
     // Force merge to trigger summation
-    await context.Database.OptimizeTableFinalAsync<PageCounter>();
+    await context.Database.OptimizeTableAsync<PageCounter>(o => o.WithFinal());
     // Allow time for the merge to complete
     await Task.Delay(500);
 
@@ -210,7 +211,7 @@ static async Task DemoAggregatingMergeTree(string connectionString)
     await using var context = new AggregatingMergeTreeContext(connectionString);
 
     // EnsureCreatedAsync generates the source table, target table, and materialized view.
-    // The AsMaterializedViewRaw in the model wires them together:
+    // The MaterializedView<T>().From<S>().DefinedAs(...) in the model wires them together:
     //   CREATE TABLE RawEventsAgg (...) ENGINE = MergeTree() ORDER BY (EventType, Timestamp)
     //   CREATE TABLE EventStats (...) ENGINE = AggregatingMergeTree() ORDER BY (EventType)
     //   CREATE MATERIALIZED VIEW ... TO EventStats AS SELECT ... FROM RawEventsAgg ...
@@ -231,17 +232,20 @@ static async Task DemoAggregatingMergeTree(string connectionString)
     Console.WriteLine("Inserted 5 raw events into source table.");
     Console.WriteLine("Materialized view automatically stores aggregate states.");
 
-    // Query the aggregated view using -Merge functions via raw SQL
-    // -Merge functions finalize the intermediate aggregate states
-    var stats = await context.Database.SqlQueryRaw<AggResult>("""
-        SELECT
-            EventType,
-            countMerge(EventCount) AS Count,
-            sumMerge(TotalAmount) AS Total
-        FROM EventStats
-        GROUP BY EventType
-        ORDER BY EventType
-    """).ToListAsync();
+    // Query the aggregated view using -Merge combinators through typed LINQ.
+    // ClickHouseQueryTranslationPreprocessor rewrites CountMerge / SumMerge into a
+    // surrogate aggregate with a merge-sentinel selector; the aggregate translator
+    // unwraps it and emits countMerge(state) / sumMerge(state) directly.
+    var stats = await context.EventStats
+        .GroupBy(s => s.EventType)
+        .Select(g => new AggResult
+        {
+            EventType = g.Key,
+            Count = g.CountMerge(s => s.EventCount),
+            Total = g.SumMerge<string, EventStat, double>(s => s.TotalAmount),
+        })
+        .OrderBy(r => r.EventType)
+        .ToListAsync();
 
     Console.WriteLine("Querying aggregated view with -Merge functions:");
     foreach (var stat in stats)
@@ -300,7 +304,7 @@ static async Task DemoCollapsingMergeTree(string connectionString)
     }
 
     // Force merge to collapse +1/-1 pairs
-    await context.Database.OptimizeTableFinalAsync<UserBalance>();
+    await context.Database.OptimizeTableAsync<UserBalance>(o => o.WithFinal());
     await Task.Delay(500);
 
     var afterMerge = await context.UserBalances
@@ -343,8 +347,8 @@ public class MergeTreeContext(string connectionString) : DbContext
         modelBuilder.Entity<PageView>(entity =>
         {
             entity.HasNoKey();
-            entity.UseMergeTree(x => new { x.ViewedAt, x.Id })
-                .HasPartitionByMonth(x => x.ViewedAt);
+            entity.UseMergeTree(x => new { x.ViewedAt, x.Id });
+            entity.HasPartitionBy(x => x.ViewedAt, PartitionGranularity.Month);
         });
     }
 }
@@ -371,7 +375,7 @@ public class ReplacingMergeTreeContext(string connectionString) : DbContext
         modelBuilder.Entity<UserProfile>(entity =>
         {
             entity.HasNoKey();
-            entity.UseReplacingMergeTree(x => x.Version, x => new { x.UserId });
+            entity.UseReplacingMergeTree(x => new { x.UserId }).WithVersion(x => x.Version);
         });
     }
 }
@@ -422,7 +426,8 @@ public class EventStat
 public class AggResult
 {
     public string EventType { get; set; } = "";
-    public ulong Count { get; set; }
+    // CountMerge returns Int64 (long), not UInt64 — match the translator return type.
+    public long Count { get; set; }
     public double Total { get; set; }
 }
 
@@ -453,15 +458,17 @@ public class AggregatingMergeTreeContext(string connectionString) : DbContext
             entity.Property(x => x.TotalAmount).HasAggregateFunction("sum", typeof(double));
 
             // Define the materialized view that populates this table from RawEventsAgg
-            entity.AsMaterializedViewRaw(
-                sourceTable: "RawEventsAgg",
-                selectSql: @"SELECT
-                    EventType,
-                    countState() AS EventCount,
-                    sumState(Amount) AS TotalAmount
-                FROM RawEventsAgg
-                GROUP BY EventType");
+            // using the typed LINQ overload with -State combinators.
+
         });
+        modelBuilder.MaterializedView<EventStat>().From<RawEvent>().DefinedAs(events => events
+                .GroupBy(x => x.EventType)
+                .Select(g => new EventStat
+                {
+                    EventType = g.Key,
+                    EventCount = g.CountState(),
+                    TotalAmount = g.SumState(x => x.Amount),
+                }));
 
         modelBuilder.Entity<AggResult>(entity =>
         {
@@ -493,7 +500,7 @@ public class CollapsingMergeTreeContext(string connectionString) : DbContext
         modelBuilder.Entity<UserBalance>(entity =>
         {
             entity.HasNoKey();
-            entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId });
+            entity.UseCollapsingMergeTree(x => new { x.UserId }).WithSign(x => x.Sign);
         });
     }
 }

@@ -1,5 +1,6 @@
 using EF.CH.Extensions;
 using Microsoft.EntityFrameworkCore;
+using EF.CH.Metadata;
 
 // ============================================================
 // Temporary Tables Sample
@@ -22,7 +23,7 @@ Console.WriteLine("Creating database and tables...");
 await context.Database.EnsureCreatedAsync();
 
 // Clean up any existing data
-await context.Database.ExecuteSqlRawAsync("TRUNCATE TABLE Orders");
+await context.Database.TruncateTableAsync<Order>();
 
 // ============================================================
 // Seed sample data
@@ -223,7 +224,7 @@ public class SampleDbContext : DbContext
             entity.ToTable("Orders");
             entity.HasKey(e => e.Id);
             entity.UseMergeTree(x => new { x.OrderDate, x.Id });
-            entity.HasPartitionByMonth(x => x.OrderDate);
+            entity.HasPartitionBy(x => x.OrderDate, PartitionGranularity.Month);
         });
     }
 }

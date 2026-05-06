@@ -1,6 +1,6 @@
 # Engine Overview
 
-Every ClickHouse table requires a storage engine. The engine determines how data is stored, merged, replicated, and queried. EF.CH supports 14 engine types across three families.
+Every ClickHouse table requires a storage engine. The engine determines how data is stored, merged, replicated, and queried. EF.CH supports 15 engine types across three families.
 
 ## Decision Flowchart
 
@@ -20,6 +20,9 @@ Do you need to store data?
     ├── Single node or multi-node?
     │   └── Multi-node  ─────────────────── Distributed engine
     │       (query fan-out)                  (+ local table with a MergeTree variant)
+    │
+    ├── Key-value lookup with atomic upsert?  ── KeeperMap engine
+    │   (one row per key, backed by Keeper)
     │
     └── What is your write pattern?
         │
@@ -48,23 +51,19 @@ Do you need to store data?
 | Engine | Use Case | Key Feature | EF.CH API |
 |--------|----------|-------------|-----------|
 | **MergeTree** | General analytics, logs, events | Columnar storage with ORDER BY | `UseMergeTree(x => new { x.Col1, x.Col2 })` |
-| **ReplacingMergeTree** | Latest state per key | Row deduplication by version | `UseReplacingMergeTree(x => x.Version, x => new { x.Id })` |
+| **ReplacingMergeTree** | Latest state per key | Row deduplication by version | `UseReplacingMergeTree(x => new { x.Id }).WithVersion(x => x.Version)` |
 | **SummingMergeTree** | Counters, running totals | Auto-sums numeric columns on merge | `UseSummingMergeTree(x => new { x.Hour, x.Category })` |
 | **AggregatingMergeTree** | Pre-aggregated dashboards | Stores intermediate aggregate states | `UseAggregatingMergeTree(x => x.Timestamp)` |
-| **CollapsingMergeTree** | Mutable state with ordered writes | +1/-1 sign column for state tracking | `UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId })` |
-| **VersionedCollapsingMergeTree** | Mutable state with unordered writes | Sign + version for out-of-order collapsing | `UseVersionedCollapsingMergeTree(x => x.Sign, x => x.Version, x => new { x.UserId })` |
-| **ReplicatedMergeTree** | Replicated general analytics | MergeTree + ZooKeeper replication | `UseReplicatedMergeTree(x => x.Id)` |
-| **ReplicatedReplacingMergeTree** | Replicated deduplication | ReplacingMergeTree + replication | `UseReplicatedReplacingMergeTree(x => x.Version, x => x.Id)` |
-| **ReplicatedSummingMergeTree** | Replicated counters | SummingMergeTree + replication | `UseReplicatedSummingMergeTree(x => new { x.Hour })` |
-| **ReplicatedAggregatingMergeTree** | Replicated pre-aggregation | AggregatingMergeTree + replication | `UseReplicatedAggregatingMergeTree(x => x.Timestamp)` |
-| **ReplicatedCollapsingMergeTree** | Replicated ordered collapsing | CollapsingMergeTree + replication | `UseReplicatedCollapsingMergeTree(x => x.Sign, x => new { x.UserId })` |
-| **ReplicatedVersionedCollapsingMergeTree** | Replicated unordered collapsing | VersionedCollapsingMergeTree + replication | `UseReplicatedVersionedCollapsingMergeTree(x => x.Sign, x => x.Version, x => new { x.UserId })` |
+| **CollapsingMergeTree** | Mutable state with ordered writes | +1/-1 sign column for state tracking | `UseCollapsingMergeTree(x => new { x.UserId }).WithSign(x => x.Sign)` |
+| **VersionedCollapsingMergeTree** | Mutable state with unordered writes | Sign + version for out-of-order collapsing | `UseVersionedCollapsingMergeTree(x => new { x.UserId }).WithSign(...).WithVersion(...)` |
+| Replicated MergeTree family | Multi-node replication for any of the above | Add ZooKeeper / Keeper replication | Chain `.WithReplication("/path", "{replica}")` on any `Use*MergeTree` builder |
 | **Memory** | Temporary/lookup tables | RAM-only, lost on restart | `UseMemoryEngine()` |
 | **Log** | Small tables (< 1M rows) | Concurrent reads, sequential writes | `UseLogEngine()` |
 | **TinyLog** | Simplest small tables | Each column in separate file, no concurrency | `UseTinyLogEngine()` |
 | **StripeLog** | Small wide tables | All columns in one file | `UseStripeLogEngine()` |
 | **Null** | Materialized view source | Data discarded after insert | `UseNullEngine()` |
 | **Distributed** | Cross-shard queries | Fan-out queries to cluster nodes | `UseDistributed("cluster", "local_table")` |
+| **KeeperMap** | Atomic key-value store | One row per key, backed by Keeper | `UseKeeperMapEngine("/kmpath", x => x.Key)` |
 
 ## MergeTree Family (6 Engines)
 
@@ -76,7 +75,7 @@ The default, general-purpose columnar storage engine. Data is stored sorted by t
 
 ```csharp
 entity.UseMergeTree(x => new { x.Timestamp, x.Id })
-    .HasPartitionByMonth(x => x.Timestamp);
+    .HasPartitionBy(x => x.Timestamp, PartitionGranularity.Month);
 ```
 
 See [MergeTree](mergetree.md) for full configuration options.
@@ -88,7 +87,8 @@ Extends MergeTree with row deduplication. During background merges, rows with th
 **When to use:** Tables that model mutable state (user profiles, product catalog, configuration) where you want "last write wins" semantics.
 
 ```csharp
-entity.UseReplacingMergeTree(x => x.Version, x => new { x.UserId });
+entity.UseReplacingMergeTree(x => new { x.UserId })
+    .WithVersion(x => x.Version);
 ```
 
 > **Note:** Without `.Final()`, queries may return duplicate rows from unmerged parts. Always use `.Final()` when you need the latest state.
@@ -126,7 +126,8 @@ Uses a sign column (`+1` for insert, `-1` for cancel) to track state changes. Du
 **When to use:** State tracking where you control the insert order (e.g., session state, inventory levels with ordered event processing).
 
 ```csharp
-entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId });
+entity.UseCollapsingMergeTree(x => new { x.UserId })
+    .WithSign(x => x.Sign);
 ```
 
 See [CollapsingMergeTree](collapsing-mergetree.md) for the insert protocol.
@@ -138,46 +139,45 @@ Like CollapsingMergeTree, but adds a version column that allows cancellation row
 **When to use:** State tracking in distributed systems where inserts may arrive out of order (e.g., event sourcing with multiple producers, replicated clusters).
 
 ```csharp
-entity.UseVersionedCollapsingMergeTree(
-    x => x.Sign,
-    x => x.Version,
-    x => new { x.UserId }
-);
+entity.UseVersionedCollapsingMergeTree(x => new { x.UserId })
+    .WithSign(x => x.Sign)
+    .WithVersion(x => x.Version);
 ```
 
 See [VersionedCollapsingMergeTree](versioned-collapsing.md) for version-based collapsing.
 
-## Replicated Variants (6 Engines)
+## Replication
 
-Each MergeTree family engine has a replicated counterpart that adds multi-node data replication via ClickHouse Keeper (or ZooKeeper). Replicated engines ensure data is copied to multiple nodes for fault tolerance.
-
-All replicated variants return a `ReplicatedEngineBuilder<T>` that supports chaining with `.WithCluster()`, `.WithReplication()`, and `.WithTableGroup()`.
+Replication is a property of the engine, not a separate engine type. Call `WithReplication(...)` on any `Use*MergeTree` builder and EF.CH emits the matching `Replicated*` variant at SQL-generation time. The cluster, table-group, and engine-specific knobs (`WithVersion`, `WithSign`, `WithIsDeleted`) all compose freely.
 
 ```csharp
 // Basic replicated MergeTree
-entity.UseReplicatedMergeTree(x => new { x.Timestamp, x.Id })
+entity.UseMergeTree(x => new { x.Timestamp, x.Id })
     .WithCluster("production_cluster")
     .WithReplication("/clickhouse/{database}/{table}", "{replica}");
 
-// Replicated ReplacingMergeTree
-entity.UseReplicatedReplacingMergeTree(x => x.Version, x => new { x.UserId })
-    .WithCluster("production_cluster");
+// Replicated ReplacingMergeTree with version + soft-delete
+entity.UseReplacingMergeTree(x => new { x.UserId })
+    .WithVersion(x => x.Version)
+    .WithIsDeleted(x => x.Deleted)
+    .WithCluster("production_cluster")
+    .WithReplication("/clickhouse/{database}/{table}");
 ```
 
 **When to use:** Any production deployment where you need data redundancy across multiple ClickHouse nodes. Requires ClickHouse Keeper or ZooKeeper for coordination.
 
-> **Note:** The replicated variants have the same merge behavior as their non-replicated counterparts. `ReplicatedReplacingMergeTree` deduplicates the same way as `ReplacingMergeTree`, but across all replicas.
+> **Note:** The replicated form has the same merge behavior as the non-replicated counterpart. `ReplicatedReplacingMergeTree` deduplicates the same way as `ReplacingMergeTree`, but across all replicas.
 
-The six replicated engines are:
+The matching engine variants emitted are:
 
-| Replicated Engine | Base Engine |
-|-------------------|-------------|
-| ReplicatedMergeTree | MergeTree |
-| ReplicatedReplacingMergeTree | ReplacingMergeTree |
-| ReplicatedSummingMergeTree | SummingMergeTree |
-| ReplicatedAggregatingMergeTree | AggregatingMergeTree |
-| ReplicatedCollapsingMergeTree | CollapsingMergeTree |
-| ReplicatedVersionedCollapsingMergeTree | VersionedCollapsingMergeTree |
+| Builder | Engine emitted (replicated) |
+|---------|------------------------------|
+| `UseMergeTree` | ReplicatedMergeTree |
+| `UseReplacingMergeTree` | ReplicatedReplacingMergeTree |
+| `UseSummingMergeTree` | ReplicatedSummingMergeTree |
+| `UseAggregatingMergeTree` | ReplicatedAggregatingMergeTree |
+| `UseCollapsingMergeTree` | ReplicatedCollapsingMergeTree |
+| `UseVersionedCollapsingMergeTree` | ReplicatedVersionedCollapsingMergeTree |
 
 ## Memory Engine
 
@@ -211,7 +211,7 @@ entity.UseStripeLogEngine(); // StripeLog
 
 See [Log Family](log-engine.md) for a detailed comparison.
 
-## Specialized Engines (2 Engines)
+## Specialized Engines (3 Engines)
 
 ### Null Engine
 
@@ -253,19 +253,34 @@ The sharding key determines how data is distributed across shards during inserts
 
 See [Distributed Engine](distributed.md) for cluster topology and sharding.
 
+### KeeperMap Engine
+
+The KeeperMap engine stores rows in ClickHouse Keeper (or ZooKeeper) keyed by a single PRIMARY KEY column. Each key maps to exactly one row — inserting a row whose key already exists atomically replaces the previous value. It does not accept `ORDER BY`, `PARTITION BY`, `TTL`, or `SAMPLE BY`.
+
+**When to use:** Small, consistent key-value data shared across nodes — feature flags, configuration, rate-limit counters, distributed locks — where you want atomic upsert semantics without `ReplacingMergeTree`'s background-merge latency.
+
+```csharp
+entity.HasKey(e => e.Key);
+entity.UseKeeperMapEngine("/keeper_map_tables/kv", x => x.Key);
+```
+
+Requires `<keeper_map_path_prefix>` to be configured in `config.xml` and a reachable Keeper (embedded or external).
+
+See [KeeperMap Engine](keeper-map.md) for server-side setup and upsert semantics.
+
 ## Engine Comparison by Capability
 
-| Capability | MergeTree | Replacing | Summing | Aggregating | Collapsing | VersionedCollapsing | Memory | Log | TinyLog | StripeLog | Null | Distributed |
-|------------|-----------|-----------|---------|-------------|------------|---------------------|--------|-----|---------|-----------|------|-------------|
-| Stores data | Yes | Yes | Yes | Yes | Yes | Yes | Yes (RAM) | Yes | Yes | Yes | No | No (proxy) |
-| Deduplication | No | Yes | No | No | No | No | No | No | No | No | N/A | N/A |
-| Auto-aggregation | No | No | Sums numerics | Merges states | No | No | No | No | No | No | N/A | N/A |
-| State cancellation | No | No | No | No | Yes (ordered) | Yes (any order) | No | No | No | No | N/A | N/A |
-| PARTITION BY | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No |
-| TTL | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No |
-| Skip indices | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No |
-| Projections | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No |
-| Replication | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | No | No | No | No | No | Built-in |
+| Capability | MergeTree | Replacing | Summing | Aggregating | Collapsing | VersionedCollapsing | Memory | Log | TinyLog | StripeLog | Null | Distributed | KeeperMap |
+|------------|-----------|-----------|---------|-------------|------------|---------------------|--------|-----|---------|-----------|------|-------------|-----------|
+| Stores data | Yes | Yes | Yes | Yes | Yes | Yes | Yes (RAM) | Yes | Yes | Yes | No | No (proxy) | Yes (in Keeper) |
+| Deduplication | No | Yes | No | No | No | No | No | No | No | No | N/A | N/A | Yes (atomic upsert) |
+| Auto-aggregation | No | No | Sums numerics | Merges states | No | No | No | No | No | No | N/A | N/A | No |
+| State cancellation | No | No | No | No | Yes (ordered) | Yes (any order) | No | No | No | No | N/A | N/A | No |
+| PARTITION BY | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No | No |
+| TTL | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No | No |
+| Skip indices | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No | No |
+| Projections | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No | No | No |
+| Replication | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | Via Replicated* | No | No | No | No | No | Built-in | Via shared Keeper |
 
 ## Common Configuration Shared by All MergeTree Engines
 
@@ -273,7 +288,7 @@ All MergeTree family engines (including replicated variants) support these table
 
 ```csharp
 entity.UseMergeTree(x => new { x.Date, x.Id })           // ORDER BY (required)
-    .HasPartitionByMonth(x => x.Date)                      // PARTITION BY
+    .HasPartitionBy(x => x.Date, PartitionGranularity.Month)                      // PARTITION BY
     .HasSampleBy(x => x.UserId)                            // SAMPLE BY
     .HasTtl(x => x.Date, TimeSpan.FromDays(90))           // TTL
     .HasEngineSettings(new Dictionary<string, string>       // SETTINGS
@@ -298,3 +313,4 @@ See [MergeTree](mergetree.md) for detailed documentation of ORDER BY, PARTITION 
 - [Log Family](log-engine.md) -- simple disk storage for small tables
 - [Null Engine](null-engine.md) -- write-only, data discarded
 - [Distributed Engine](distributed.md) -- cross-cluster query fan-out
+- [KeeperMap Engine](keeper-map.md) -- atomic key-value storage backed by ClickHouse Keeper

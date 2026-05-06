@@ -2,6 +2,7 @@ using EF.CH.BulkInsert;
 using EF.CH.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.ClickHouse;
+using EF.CH.Metadata;
 
 // ============================================================
 // Temp Table Workflow Sample
@@ -24,7 +25,7 @@ using Testcontainers.ClickHouse;
 // ============================================================
 
 var container = new ClickHouseBuilder()
-    .WithImage("clickhouse/clickhouse-server:latest")
+    .WithImage("clickhouse/clickhouse-server:25.6")
     .Build();
 
 Console.WriteLine("Starting ClickHouse container...");
@@ -238,17 +239,19 @@ static async Task LoadToFinalAsync(EtlDbContext context)
 
     // INSERT...SELECT from source to final table
     // This moves data server-side without client round-trips
-    var insertResult = await context.FinalRecords.ExecuteInsertFromQueryAsync(
-        context.RawImports.Where(r => r.Status == "valid"),
-        raw => new FinalRecord
-        {
-            ExternalId = raw.ExternalId,
-            CategoryCode = raw.CategoryCode,
-            RegionCode = raw.RegionCode,
-            Amount = raw.RawAmount,
-            ImportDate = raw.RawDate,
-            ProcessedAt = DateTime.UtcNow
-        });
+    var insertResult = await context.RawImports
+        .Where(r => r.Status == "valid")
+        .InsertIntoAsync(
+            context.FinalRecords,
+            raw => new FinalRecord
+            {
+                ExternalId = raw.ExternalId,
+                CategoryCode = raw.CategoryCode,
+                RegionCode = raw.RegionCode,
+                Amount = raw.RawAmount,
+                ImportDate = raw.RawDate,
+                ProcessedAt = DateTime.UtcNow
+            });
 
     Console.WriteLine($"INSERT...SELECT completed in {insertResult.Elapsed.TotalMilliseconds:F0}ms");
 
@@ -337,19 +340,20 @@ static async Task ScopedWorkflowAsync(EtlDbContext context)
         Console.WriteLine("\n[Load] Moving filtered data to final table...");
 
         // Clear existing final records for clean demo
-        await context.Database.ExecuteSqlRawAsync(@"TRUNCATE TABLE ""final_records""");
+        await context.Database.TruncateTableAsync("final_records");
 
-        var loadResult = await context.FinalRecords.ExecuteInsertFromQueryAsync(
-            filterTemp.Query(),
-            raw => new FinalRecord
-            {
-                ExternalId = raw.ExternalId,
-                CategoryCode = raw.CategoryCode,
-                RegionCode = raw.RegionCode,
-                Amount = raw.RawAmount,
-                ImportDate = raw.RawDate,
-                ProcessedAt = DateTime.UtcNow
-            });
+        var loadResult = await filterTemp.Query()
+            .InsertIntoAsync(
+                context.FinalRecords,
+                raw => new FinalRecord
+                {
+                    ExternalId = raw.ExternalId,
+                    CategoryCode = raw.CategoryCode,
+                    RegionCode = raw.RegionCode,
+                    Amount = raw.RawAmount,
+                    ImportDate = raw.RawDate,
+                    ProcessedAt = DateTime.UtcNow
+                });
 
         var finalCount = await context.FinalRecords.CountAsync();
         Console.WriteLine($"[Load] Loaded {finalCount:N0} records to final table " +
@@ -451,7 +455,7 @@ public class EtlDbContext(string connectionString) : DbContext
             entity.ToTable("final_records");
             entity.HasNoKey();
             entity.UseMergeTree(x => new { x.ProcessedAt, x.ExternalId });
-            entity.HasPartitionByMonth(x => x.ProcessedAt);
+            entity.HasPartitionBy(x => x.ProcessedAt, PartitionGranularity.Month);
 
             entity.Property(e => e.CategoryCode).HasLowCardinality();
             entity.Property(e => e.RegionCode).HasLowCardinality();

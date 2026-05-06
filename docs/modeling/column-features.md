@@ -8,71 +8,39 @@ All column features are configured via `PropertyBuilder` extension methods in `O
 
 ## Compression Codecs
 
-ClickHouse supports codec chains that preprocess and compress column data. EF.CH provides both preset methods and a fluent builder for custom chains.
-
-### Preset Codecs
+ClickHouse supports codec chains that preprocess and compress column data. EF.CH exposes them via a single fluent builder that validates codec combinations and covers every ClickHouse codec.
 
 ```csharp
 modelBuilder.Entity<SensorReading>(entity =>
 {
-    // Timestamps: DoubleDelta + LZ4
+    // Timestamps with regular intervals
     entity.Property(x => x.Timestamp)
-        .HasTimestampCodec();
+        .HasCodec(c => c.DoubleDelta().LZ4());
 
-    // Sequential IDs or counters: Delta + ZSTD
+    // Sequential IDs or counters
     entity.Property(x => x.SequenceNumber)
-        .HasSequentialCodec();
+        .HasCodec(c => c.Delta().ZSTD());
 
-    // Floating-point sensor values: Gorilla + ZSTD(1)
+    // Floating-point sensor values
     entity.Property(x => x.Temperature)
-        .HasFloatCodec();
+        .HasCodec(c => c.Gorilla().ZSTD(1));
 
-    // Large text or binary payloads: ZSTD(9)
+    // Large text or binary payloads
     entity.Property(x => x.Payload)
-        .HasHighCompressionCodec();
+        .HasCodec(c => c.ZSTD(9));
 
-    // Integers with sparse value ranges: T64 + LZ4
+    // Integers with sparse value ranges
     entity.Property(x => x.StatusCode)
-        .HasIntegerCodec();
+        .HasCodec(c => c.T64().LZ4());
 
     // Disable compression entirely
     entity.Property(x => x.PreCompressedData)
-        .HasNoCompression();
+        .HasCodec(c => c.None());
+
+    // Custom level
+    entity.Property(x => x.Value)
+        .HasCodec(c => c.FPC(12).ZSTD());
 });
-```
-
-| Method | Codec Chain | Best For |
-|---|---|---|
-| `HasTimestampCodec()` | DoubleDelta, LZ4 | Timestamps with regular intervals |
-| `HasSequentialCodec()` | Delta, ZSTD | Monotonically increasing IDs, counters |
-| `HasFloatCodec()` | Gorilla, ZSTD(1) | Slowly changing float values (sensors) |
-| `HasHighCompressionCodec()` | ZSTD(9) | JSON, XML, binary payloads |
-| `HasIntegerCodec()` | T64, LZ4 | Integers that don't use their full range |
-| `HasNoCompression()` | NONE | Already-compressed data |
-
-### Custom Codec Chain (String)
-
-```csharp
-entity.Property(x => x.Timestamp)
-    .HasCodec("DoubleDelta, LZ4");
-
-entity.Property(x => x.RawData)
-    .HasCodec("ZSTD(9)");
-```
-
-### Custom Codec Chain (Fluent Builder)
-
-The fluent builder validates codec combinations and supports all ClickHouse codecs.
-
-```csharp
-entity.Property(x => x.Timestamp)
-    .HasCodec(c => c.DoubleDelta().LZ4());
-
-entity.Property(x => x.SensorId)
-    .HasCodec(c => c.Delta().ZSTD(3));
-
-entity.Property(x => x.Value)
-    .HasCodec(c => c.FPC(12).ZSTD());
 ```
 
 Available builder methods: `Delta()`, `DoubleDelta()`, `Gorilla()`, `T64()`, `FPC(level)`, `LZ4()`, `ZSTD(level)`, `None()`.
@@ -175,6 +143,63 @@ TraceId UUID DEFAULT generateUUIDv4()
 ```
 
 Unlike MATERIALIZED, DEFAULT columns can receive explicit values during INSERT.
+
+#### Server-generated identifiers
+
+For common identifier-generator defaults, EF.CH provides strongly-typed sugar that wraps `HasDefaultExpression` and also sets `ValueGeneratedOnAdd` (so EF omits the column from INSERTs):
+
+| Helper | ClickHouse expression | CLR type |
+|---|---|---|
+| `HasSerialIDDefault("counter_name")` | `generateSerialID('counter_name')` | `ulong` (UInt64) — Keeper-backed, gap-free monotonic |
+| `HasUuidV4Default()` | `generateUUIDv4()` | `Guid` — random |
+| `HasUuidV7Default()` | `generateUUIDv7()` | `Guid` — time-sortable |
+| `HasUlidDefault()` | `generateULID()` | `string` — 26-char sortable |
+| `HasSnowflakeIDDefault()` | `generateSnowflakeID()` | `long` (Int64) |
+
+```csharp
+modelBuilder.Entity<Order>(entity =>
+{
+    entity.Property(x => x.Id).HasSerialIDDefault("orders_counter");
+    entity.Property(x => x.TraceId).HasUuidV7Default();
+});
+```
+
+`generateSerialID` requires ClickHouse Keeper to be configured. See the [IdentifierDefaultsSample](../../samples/IdentifierDefaultsSample) for a runnable example.
+
+### EPHEMERAL
+
+Write-only input columns. Not stored on disk; used to feed DEFAULT or MATERIALIZED expressions on other columns.
+
+```csharp
+modelBuilder.Entity<Record>(entity =>
+{
+    // Raw value supplied at INSERT, never stored.
+    entity.Property(x => x.UnhashedKey)
+        .HasEphemeralExpression();
+
+    // Derived column, computed server-side from the ephemeral input.
+    entity.Property(x => x.HashedKey)
+        .HasMaterializedExpression("sipHash64(\"UnhashedKey\")");
+
+    // Optional default: used if the caller omits the column from INSERT.
+    entity.Property(x => x.CreatedAt)
+        .HasEphemeralExpression("now()");
+});
+```
+
+**Generated SQL:**
+
+```sql
+UnhashedKey UInt64 EPHEMERAL,
+HashedKey UInt64 MATERIALIZED sipHash64("UnhashedKey"),
+CreatedAt DateTime64(3) EPHEMERAL now()
+```
+
+EPHEMERAL is mutually exclusive with MATERIALIZED, ALIAS, and DEFAULT on the same property. Compression codecs are not allowed (there is no storage to compress).
+
+> **Caveat — ephemeral columns always read back as defaults.** ClickHouse rejects explicit SELECTs of ephemeral columns, so EF.CH rewrites every reference to an ephemeral column in generated SQL to `defaultValueOfTypeName('<StoreType>')`. Queries succeed, but the property always comes back as the CLR default (`0`, `null`, `Guid.Empty`, etc.). Use ephemeral columns only for inputs whose derived MATERIALIZED result is the thing you actually care about.
+
+The property is configured with `BeforeSaveBehavior = Save`, `AfterSaveBehavior = Ignore`, and `ValueGenerated = Never` — included in INSERTs, excluded from UPDATEs, client-supplied.
 
 ---
 
@@ -434,10 +459,10 @@ modelBuilder.Entity<SensorReading>(entity =>
 
     // Compression codecs
     entity.Property(x => x.Timestamp)
-        .HasTimestampCodec();
+        .HasCodec(c => c.DoubleDelta().LZ4());
 
     entity.Property(x => x.Temperature)
-        .HasFloatCodec();
+        .HasCodec(c => c.Gorilla().ZSTD(1));
 
     // LowCardinality for repeated string values
     entity.Property(x => x.DeviceType)

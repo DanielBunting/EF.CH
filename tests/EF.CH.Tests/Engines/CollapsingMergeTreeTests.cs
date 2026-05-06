@@ -13,7 +13,7 @@ namespace EF.CH.Tests.Engines;
 public class CollapsingMergeTreeTests : IAsyncLifetime
 {
     private readonly ClickHouseContainer _container = new ClickHouseBuilder()
-        .WithImage("clickhouse/clickhouse-server:latest")
+        .WithImage("clickhouse/clickhouse-server:25.6")
         .Build();
 
     public async Task InitializeAsync()
@@ -104,7 +104,7 @@ public class CollapsingMergeTreeTests : IAsyncLifetime
         {
             entity.ToTable("collapsing_test");
             entity.HasKey(e => e.Id);
-            entity.UseCollapsingMergeTree(x => x.Sign, x => x.Id);
+            entity.UseCollapsingMergeTree(x => x.Id).WithSign(x => x.Sign);
         });
 
         var model = builder.FinalizeModel();
@@ -124,7 +124,7 @@ public class CollapsingMergeTreeTests : IAsyncLifetime
         {
             entity.ToTable("versioned_test");
             entity.HasKey(e => e.Id);
-            entity.UseVersionedCollapsingMergeTree(x => x.Sign, x => x.Version, x => x.Id);
+            entity.UseVersionedCollapsingMergeTree(x => x.Id).WithSign(x => x.Sign).WithVersion(x => x.Version);
         });
 
         var model = builder.FinalizeModel();
@@ -145,7 +145,7 @@ public class CollapsingMergeTreeTests : IAsyncLifetime
         {
             entity.ToTable("multi_order");
             entity.HasKey(e => e.Id);
-            entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId, x.EventTime });
+            entity.UseCollapsingMergeTree(x => new { x.UserId, x.EventTime }).WithSign(x => x.Sign);
         });
 
         var model = builder.FinalizeModel();

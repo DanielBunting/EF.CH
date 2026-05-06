@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Linq.Expressions;
-using System.Threading;
 using EF.CH.Extensions;
 using EF.CH.Query.Internal.Expressions;
 using EF.CH.Query.Internal.WithFill;
@@ -21,47 +20,13 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     private bool _inDeleteContext;
     private bool _inUpdateContext;
 
-    // Thread-local storage for query settings (set during translation, read during SQL generation)
-    [ThreadStatic]
-    private static Dictionary<string, object>? _currentQuerySettings;
-
-    // Thread-local storage for WITH FILL / INTERPOLATE options
-    [ThreadStatic]
-    private static ClickHouseQueryCompilationContextOptions? _currentWithFillOptions;
-
-    // Thread-local storage for PREWHERE expression
-    [ThreadStatic]
-    private static SqlExpression? _currentPreWhereExpression;
-
-    // Thread-local storage for LIMIT BY options
-    [ThreadStatic]
-    private static int? _currentLimitByLimit;
-
-    [ThreadStatic]
-    private static int? _currentLimitByOffset;
-
-    [ThreadStatic]
-    private static List<SqlExpression>? _currentLimitByExpressions;
-
-    // Thread-local storage for GROUP BY modifier (stored as int for Interlocked.Exchange compatibility)
-    [ThreadStatic]
-    private static int _currentGroupByModifierValue;
-
-    // Thread-local storage for raw SQL filter
-    [ThreadStatic]
-    private static string? _currentRawFilter;
-
-    // Thread-local storage for CTE definitions
-    [ThreadStatic]
-    private static List<CteDefinition>? _currentCteDefinitions;
-
-    // Thread-local storage for ARRAY JOIN specifications
-    [ThreadStatic]
-    private static List<ArrayJoinSpec>? _currentArrayJoinSpecs;
-
-    // Thread-local storage for ASOF JOIN metadata
-    [ThreadStatic]
-    private static AsofJoinInfo? _currentAsofJoin;
+    // Per-query state, lifted from the outer SelectExpression's Tags on the
+    // first VisitSelect call via ClickHouseQueryStateRegistry. Each EF Core
+    // query gets its own SQL-generator instance (via IQuerySqlGeneratorFactory.Create),
+    // so this is safe as an instance field. Replaces the prior [ThreadStatic]
+    // hand-off, which dropped state when the postprocessor and SQL generator
+    // were scheduled on different ThreadPool workers under parallel async pressure.
+    private ClickHouseQueryGenerationContext? _ctx;
 
     public ClickHouseQuerySqlGenerator(
         QuerySqlGeneratorDependencies dependencies,
@@ -70,96 +35,6 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     {
         _sqlGenerationHelper = dependencies.SqlGenerationHelper;
         _typeMappingSource = typeMappingSource;
-    }
-
-    /// <summary>
-    /// Sets query settings to be appended as SETTINGS clause.
-    /// This is called during query translation and read during SQL generation.
-    /// Settings are automatically cleared after being consumed by GenerateSettings().
-    /// </summary>
-    internal static void SetQuerySettings(Dictionary<string, object> settings)
-    {
-        _currentQuerySettings = settings.Count > 0 ? new Dictionary<string, object>(settings) : null;
-    }
-
-    /// <summary>
-    /// Sets WITH FILL / INTERPOLATE options for SQL generation.
-    /// </summary>
-    internal static void SetWithFillOptions(ClickHouseQueryCompilationContextOptions options)
-    {
-        _currentWithFillOptions = (options.HasWithFill || options.HasInterpolate) ? options : null;
-    }
-
-    /// <summary>
-    /// Sets PREWHERE expression to be generated before WHERE clause.
-    /// </summary>
-    internal static void SetPreWhereExpression(SqlExpression expression)
-    {
-        _currentPreWhereExpression = expression;
-    }
-
-    /// <summary>
-    /// Sets LIMIT BY options for SQL generation.
-    /// LIMIT BY generates: LIMIT [offset,] limit BY column1[, column2, ...]
-    /// </summary>
-    internal static void SetLimitBy(int limit, int? offset, List<SqlExpression> expressions)
-    {
-        _currentLimitByLimit = limit;
-        _currentLimitByOffset = offset;
-        _currentLimitByExpressions = expressions;
-    }
-
-    /// <summary>
-    /// Sets GROUP BY modifier (ROLLUP, CUBE, or TOTALS) for SQL generation.
-    /// </summary>
-    internal static void SetGroupByModifier(GroupByModifier modifier)
-    {
-        _currentGroupByModifierValue = (int)modifier;
-    }
-
-    /// <summary>
-    /// Sets a raw SQL filter to be AND-ed into the WHERE clause.
-    /// </summary>
-    internal static void SetRawFilter(string rawFilter)
-    {
-        _currentRawFilter = rawFilter;
-    }
-
-    /// <summary>
-    /// Sets CTE definitions to be prepended as a WITH clause.
-    /// </summary>
-    internal static void SetCteDefinitions(List<CteDefinition> definitions)
-    {
-        _currentCteDefinitions = definitions.Count > 0 ? definitions : null;
-    }
-
-    /// <summary>
-    /// Sets ARRAY JOIN specifications for SQL generation.
-    /// </summary>
-    internal static void SetArrayJoinSpecs(List<ArrayJoinSpec> specs)
-    {
-        _currentArrayJoinSpecs = specs.Count > 0 ? new List<ArrayJoinSpec>(specs) : null;
-    }
-
-    /// <summary>
-    /// Sets ASOF JOIN metadata for SQL generation.
-    /// </summary>
-    internal static void SetAsofJoin(AsofJoinInfo info)
-    {
-        _currentAsofJoin = info;
-    }
-
-    /// <summary>
-    /// Clears query settings after SQL generation.
-    /// </summary>
-    /// <remarks>
-    /// This method is no longer needed as settings are automatically cleared
-    /// when consumed by GenerateSettings(). Kept for backward compatibility.
-    /// </remarks>
-    [Obsolete("Settings are now auto-cleared after consumption. This method is no longer needed.")]
-    internal static void ClearQuerySettings()
-    {
-        _currentQuerySettings = null;
     }
 
     /// <summary>
@@ -252,8 +127,9 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// </summary>
     private void GenerateSettings()
     {
-        // Capture and clear settings atomically to prevent leakage
-        var settings = Interlocked.Exchange(ref _currentQuerySettings, null);
+        // Capture and clear settings to prevent leakage across queries
+        var settings = _ctx?.QuerySettings;
+        if (_ctx != null) _ctx.QuerySettings = null;
 
         if (settings == null || settings.Count == 0)
         {
@@ -301,7 +177,7 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     protected override Expression VisitExtension(Expression extensionExpression)
     {
         // Check for ASOF JOIN override on InnerJoinExpression
-        if (extensionExpression is InnerJoinExpression innerJoin && _currentAsofJoin != null)
+        if (extensionExpression is InnerJoinExpression innerJoin && _ctx?.AsofJoin != null)
         {
             return VisitAsofJoin(innerJoin);
         }
@@ -317,8 +193,24 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
             ClickHouseJsonPathExpression jsonPathExpression => VisitJsonPath(jsonPathExpression),
             ClickHouseCteReferenceExpression cteRef => VisitCteReference(cteRef),
             ClickHouseRawSqlExpression rawSql => VisitRawSql(rawSql),
+            ClickHouseLambdaExpression lambda => VisitLambda(lambda),
             _ => base.VisitExtension(extensionExpression)
         };
+    }
+
+    private Expression VisitLambda(ClickHouseLambdaExpression lambda)
+    {
+        if (lambda.ParameterNames.Count == 1)
+        {
+            Sql.Append(lambda.ParameterNames[0]);
+        }
+        else
+        {
+            Sql.Append("(").Append(string.Join(", ", lambda.ParameterNames)).Append(")");
+        }
+        Sql.Append(" -> ");
+        Visit(lambda.Body);
+        return lambda;
     }
 
     /// <summary>
@@ -623,7 +515,7 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
         var result = base.VisitOrdering(orderingExpression);
 
         // Check if this column has a WITH FILL spec
-        var options = _currentWithFillOptions;
+        var options = _ctx?.WithFillOptions;
         if (options?.HasWithFill == true)
         {
             var columnName = GetOrderingColumnName(orderingExpression);
@@ -779,7 +671,8 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// </summary>
     private void GenerateInterpolateClause()
     {
-        var options = Interlocked.Exchange(ref _currentWithFillOptions, null);
+        var options = _ctx?.WithFillOptions;
+        if (_ctx != null) _ctx.WithFillOptions = null;
 
         if (options?.HasInterpolate != true)
         {
@@ -817,13 +710,44 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     }
 
     /// <summary>
-    /// Generates the GROUP BY modifier (WITH ROLLUP/CUBE/TOTALS) if set.
+    /// Generates the GROUP BY clause, with handling for ROLLUP/CUBE/TOTALS modifiers.
+    /// <para>
+    /// TOTALS is rewritten to <c>GROUPING SETS ((keys...), ())</c> rather than emitted as
+    /// <c>WITH TOTALS</c>. Reason: ClickHouse only includes the WITH TOTALS extra row in
+    /// JSON*/TabSeparated*/Pretty* output formats; RowBinary (used by ClickHouse.Driver
+    /// and therefore EF Core here) silently drops it. GROUPING SETS produces the grand
+    /// total as an ordinary GROUP BY row that streams back over RowBinary.
+    /// </para>
     /// </summary>
-    private void GenerateGroupByModifier()
+    private void GenerateGroupByClause(SelectExpression selectExpression)
     {
-        // Capture and clear the modifier (atomic exchange for int, then cast)
-        var modifierValue = Interlocked.Exchange(ref _currentGroupByModifierValue, 0);
-        var modifier = (GroupByModifier)modifierValue;
+        if (selectExpression.GroupBy.Count == 0)
+        {
+            return;
+        }
+
+        var modifier = _ctx?.GroupByModifier ?? GroupByModifier.None;
+        if (_ctx != null) _ctx.GroupByModifier = GroupByModifier.None;
+
+        Sql.AppendLine().Append("GROUP BY ");
+
+        if (modifier == GroupByModifier.Totals)
+        {
+            Sql.Append("GROUPING SETS ((");
+            for (var i = 0; i < selectExpression.GroupBy.Count; i++)
+            {
+                if (i > 0) Sql.Append(", ");
+                Visit(selectExpression.GroupBy[i]);
+            }
+            Sql.Append("), ())");
+            return;
+        }
+
+        for (var i = 0; i < selectExpression.GroupBy.Count; i++)
+        {
+            if (i > 0) Sql.Append(", ");
+            Visit(selectExpression.GroupBy[i]);
+        }
 
         switch (modifier)
         {
@@ -832,9 +756,6 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
                 break;
             case GroupByModifier.Cube:
                 Sql.Append(" WITH CUBE");
-                break;
-            case GroupByModifier.Totals:
-                Sql.Append(" WITH TOTALS");
                 break;
         }
     }
@@ -845,15 +766,16 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// </summary>
     private void GenerateLimitBy()
     {
-        // Capture and clear atomically to prevent leakage
-        // Note: Interlocked.Exchange doesn't support nullable value types, so we capture and clear manually
-        var limit = _currentLimitByLimit;
-        var offset = _currentLimitByOffset;
-        var expressions = Interlocked.Exchange(ref _currentLimitByExpressions, null);
-
-        // Clear the value types after capture
-        _currentLimitByLimit = null;
-        _currentLimitByOffset = null;
+        // Capture and clear to prevent leakage across queries
+        var limit = _ctx?.LimitByLimit;
+        var offset = _ctx?.LimitByOffset;
+        var expressions = _ctx?.LimitByExpressions;
+        if (_ctx != null)
+        {
+            _ctx.LimitByLimit = null;
+            _ctx.LimitByOffset = null;
+            _ctx.LimitByExpressions = null;
+        }
 
         if (limit == null || expressions == null || expressions.Count == 0)
         {
@@ -910,6 +832,11 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
             {
                 _inDeleteContext = false;
             }
+        }
+        else
+        {
+            // ClickHouse mutations require a WHERE clause; emit WHERE 1 to match all rows.
+            Sql.AppendLine().Append("WHERE 1");
         }
 
         return deleteExpression;
@@ -976,9 +903,30 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// <summary>
     /// Generates column reference.
     /// In DELETE/UPDATE context, omits table alias since ClickHouse mutations don't support aliases.
+    /// Ephemeral columns are rewritten to a typed default (via <c>defaultValueOfTypeName</c>)
+    /// since ClickHouse rejects SELECTs of ephemeral columns and a bare <c>NULL</c>
+    /// would break the data reader for non-nullable CLR properties.
     /// </summary>
     protected override Expression VisitColumn(ColumnExpression columnExpression)
     {
+        var ephemeralColumns = _ctx?.EphemeralColumns;
+        if (ephemeralColumns is not null
+            && ephemeralColumns.Contains(columnExpression.Name))
+        {
+            var storeType = columnExpression.TypeMapping?.StoreType;
+            if (!string.IsNullOrEmpty(storeType))
+            {
+                Sql.Append("defaultValueOfTypeName('");
+                Sql.Append(storeType.Replace("'", "''"));
+                Sql.Append("')");
+            }
+            else
+            {
+                Sql.Append("NULL");
+            }
+            return columnExpression;
+        }
+
         if (_inDeleteContext || _inUpdateContext)
         {
             // In DELETE/UPDATE context, use unqualified column name
@@ -995,24 +943,53 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// PREWHERE is injected between FROM and WHERE.
     /// GROUP BY modifiers (ROLLUP, CUBE, TOTALS) are appended after GROUP BY.
     /// </summary>
+    /// <summary>
+    /// Lifts the per-query context from the outer SelectExpression's Tags via
+    /// <see cref="ClickHouseQueryStateRegistry"/>, then emits the remaining
+    /// (user-visible) tags as SQL comments. Hooking here — rather than in
+    /// <c>VisitSelect</c> — is load-bearing: the base
+    /// <c>GenerateRootCommand</c> calls <c>GenerateTagsHeaderComment(selectExpression.Tags)</c>
+    /// BEFORE <c>VisitSelect</c>, so consuming our tag in VisitSelect would leave
+    /// it as a stray <c>-- ch-state:&lt;guid&gt;</c> comment at the top of the SQL.
+    /// </summary>
+    protected override void GenerateTagsHeaderComment(ISet<string> tags)
+    {
+        if (_ctx is null)
+        {
+            _ctx = ClickHouseQueryStateRegistry.TryConsume(tags);
+        }
+        base.GenerateTagsHeaderComment(tags);
+    }
+
     protected override Expression VisitSelect(SelectExpression selectExpression)
     {
+        // Defence in depth: if the entry point wasn't a top-level SelectExpression
+        // (e.g. the caller invoked the SQL generator on a sub-tree directly),
+        // GenerateTagsHeaderComment never fired. Lift here too on first visit.
+        if (_ctx is null)
+        {
+            _ctx = ClickHouseQueryStateRegistry.TryConsume(selectExpression.Tags);
+        }
+
         // Capture and clear CTE definitions (only at outermost SELECT)
-        var cteDefinitions = Interlocked.Exchange(ref _currentCteDefinitions, null);
+        var cteDefinitions = _ctx?.CteDefinitions;
+        if (_ctx != null) _ctx.CteDefinitions = null;
         if (cteDefinitions?.Count > 0)
         {
             GenerateWithClause(cteDefinitions);
         }
 
-        // Capture and clear PREWHERE expression atomically
-        var preWhereExpr = Interlocked.Exchange(ref _currentPreWhereExpression, null);
+        // Capture and clear PREWHERE expression
+        var preWhereExpr = _ctx?.PreWhereExpression;
+        if (_ctx != null) _ctx.PreWhereExpression = null;
 
-        // Capture and clear raw filter atomically
-        var rawFilter = Interlocked.Exchange(ref _currentRawFilter, null);
+        // Capture and clear raw filter
+        var rawFilter = _ctx?.RawFilter;
+        if (_ctx != null) _ctx.RawFilter = null;
 
         // Check if we have a GROUP BY modifier - we need to handle this specially
-        var hasGroupByModifier = _currentGroupByModifierValue != 0;
-        var hasArrayJoin = _currentArrayJoinSpecs is { Count: > 0 };
+        var hasGroupByModifier = (_ctx?.GroupByModifier ?? GroupByModifier.None) != GroupByModifier.None;
+        var hasArrayJoin = _ctx?.ArrayJoinSpecs is { Count: > 0 };
 
         if (preWhereExpr == null && rawFilter == null && !hasGroupByModifier && !hasArrayJoin)
         {
@@ -1099,19 +1076,8 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
             Sql.Append(rawFilter);
         }
 
-        // Generate GROUP BY
-        if (selectExpression.GroupBy.Count > 0)
-        {
-            Sql.AppendLine().Append("GROUP BY ");
-            for (var i = 0; i < selectExpression.GroupBy.Count; i++)
-            {
-                if (i > 0) Sql.Append(", ");
-                Visit(selectExpression.GroupBy[i]);
-            }
-
-            // Append GROUP BY modifier if set
-            GenerateGroupByModifier();
-        }
+        // Generate GROUP BY (with ROLLUP / CUBE / GROUPING SETS-from-TOTALS handling)
+        GenerateGroupByClause(selectExpression);
 
         // Generate HAVING
         if (selectExpression.Having != null)
@@ -1196,19 +1162,8 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
             Visit(selectExpression.Predicate);
         }
 
-        // Generate GROUP BY with modifier
-        if (selectExpression.GroupBy.Count > 0)
-        {
-            Sql.AppendLine().Append("GROUP BY ");
-            for (var i = 0; i < selectExpression.GroupBy.Count; i++)
-            {
-                if (i > 0) Sql.Append(", ");
-                Visit(selectExpression.GroupBy[i]);
-            }
-
-            // Append GROUP BY modifier
-            GenerateGroupByModifier();
-        }
+        // Generate GROUP BY with modifier (ROLLUP / CUBE / TOTALS-as-GROUPING-SETS)
+        GenerateGroupByClause(selectExpression);
 
         // Generate HAVING
         if (selectExpression.Having != null)
@@ -1239,7 +1194,8 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// </summary>
     private void GenerateArrayJoin()
     {
-        var specs = Interlocked.Exchange(ref _currentArrayJoinSpecs, null);
+        var specs = _ctx?.ArrayJoinSpecs;
+        if (_ctx != null) _ctx.ArrayJoinSpecs = null;
         if (specs is not { Count: > 0 }) return;
 
         foreach (var group in specs.GroupBy(s => s.IsLeft))
@@ -1267,7 +1223,8 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
     /// </summary>
     private Expression VisitAsofJoin(InnerJoinExpression innerJoinExpression)
     {
-        var asofJoin = Interlocked.Exchange(ref _currentAsofJoin, null);
+        var asofJoin = _ctx?.AsofJoin;
+        if (_ctx != null) _ctx.AsofJoin = null;
 
         Sql.AppendLine();
         Sql.Append(asofJoin!.IsLeft ? "ASOF LEFT JOIN " : "ASOF JOIN ");

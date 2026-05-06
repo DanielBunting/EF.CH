@@ -1,6 +1,7 @@
 using EF.CH.Metadata;
 using EF.CH.Storage.Internal;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
 namespace EF.CH.Extensions;
@@ -38,6 +39,8 @@ public static class ClickHousePropertyBuilderExtensions
         [typeof(DateTime)] = "DateTime64(3)",
         [typeof(DateOnly)] = "Date",
         [typeof(string)] = "String",
+        [typeof(bool)] = "Bool",
+        [typeof(Guid)] = "UUID",
     };
 
     /// <summary>
@@ -557,6 +560,70 @@ public static class ClickHousePropertyBuilderExtensions
         return propertyBuilder;
     }
 
+    /// <summary>
+    /// Configures an explicit default value to use instead of NULL for this property,
+    /// overriding the inferred default. Use this overload when the desired default
+    /// does not match <c>default(T)</c>, or when you need to specify a runtime value
+    /// not known at compile time.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Same caveats as the typed overload apply: <c>p.HasValue</c> and <c>p ?? x</c>
+    /// will silently match wrong rows because the value converter rewrites null to
+    /// the default at read time. Use <c>p == null</c> instead.
+    /// </para>
+    /// <para>
+    /// The runtime CLR type of <paramref name="value"/> must match the property's
+    /// underlying (non-nullable) type. A mismatch is reported as an
+    /// <see cref="InvalidOperationException"/>.
+    /// </para>
+    /// </remarks>
+    /// <typeparam name="TProperty">The property type (must be nullable).</typeparam>
+    /// <param name="propertyBuilder">The property builder.</param>
+    /// <param name="value">The default value to represent null.</param>
+    /// <returns>The property builder for chaining.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when called on a non-nullable property, or when <paramref name="value"/>
+    /// has a CLR type incompatible with the property type.
+    /// </exception>
+    public static PropertyBuilder<TProperty> HasDefaultForNull<TProperty>(
+        this PropertyBuilder<TProperty> propertyBuilder,
+        object value)
+    {
+        ArgumentNullException.ThrowIfNull(propertyBuilder);
+        ArgumentNullException.ThrowIfNull(value);
+
+        var clrType = propertyBuilder.Metadata.ClrType;
+        var underlyingType = Nullable.GetUnderlyingType(clrType);
+        var isNullableValueType = underlyingType != null;
+        var isNullableReferenceType = !clrType.IsValueType;
+
+        if (!isNullableValueType && !isNullableReferenceType)
+        {
+            throw new InvalidOperationException(
+                $"HasDefaultForNull can only be used on nullable properties. " +
+                $"Property '{propertyBuilder.Metadata.Name}' is of non-nullable type '{clrType.Name}'.");
+        }
+
+        var expectedType = underlyingType ?? clrType;
+        if (!expectedType.IsInstanceOfType(value))
+        {
+            throw new InvalidOperationException(
+                $"HasDefaultForNull value of type '{value.GetType().Name}' is not " +
+                $"compatible with property '{propertyBuilder.Metadata.Name}' of type '{expectedType.Name}'.");
+        }
+
+        propertyBuilder.HasAnnotation(ClickHouseAnnotationNames.DefaultForNull, value);
+
+        var converter = DefaultForNullValueConverterFactory.Create(clrType, value);
+        if (converter != null)
+        {
+            propertyBuilder.HasConversion(converter);
+        }
+
+        return propertyBuilder;
+    }
+
     #endregion
 
     #region Computed Columns
@@ -740,6 +807,73 @@ public static class ClickHousePropertyBuilderExtensions
 
         propertyBuilder.HasAnnotation(ClickHouseAnnotationNames.DefaultExpression, expression);
         return propertyBuilder;
+    }
+
+    /// <summary>
+    /// Configures the property as a ClickHouse EPHEMERAL column.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// EPHEMERAL columns are not stored on disk. They exist only during INSERT
+    /// and their values feed into DEFAULT / MATERIALIZED expressions on other
+    /// columns. ClickHouse rejects explicit SELECTs of ephemeral columns;
+    /// EF.CH rewrites such projections to <c>NULL</c> so queries don't error,
+    /// but an ephemeral property will always read back as its CLR default.
+    /// </para>
+    /// <para>
+    /// The property is configured with <c>BeforeSaveBehavior = Save</c>,
+    /// <c>AfterSaveBehavior = Ignore</c>, and <c>ValueGenerated = Never</c> —
+    /// included in INSERTs, excluded from UPDATEs, client-supplied.
+    /// </para>
+    /// <para>
+    /// Mutually exclusive with <c>HasMaterializedExpression</c>,
+    /// <c>HasAliasExpression</c>, <c>HasDefaultExpression</c>, and <c>HasCodec</c>.
+    /// </para>
+    /// </remarks>
+    /// <typeparam name="TProperty">The property type.</typeparam>
+    /// <param name="propertyBuilder">The property builder.</param>
+    /// <param name="defaultExpression">Optional ClickHouse SQL default expression (e.g. <c>"now()"</c>). Null means no default.</param>
+    /// <returns>The property builder for chaining.</returns>
+    /// <example>
+    /// <code>
+    /// modelBuilder.Entity&lt;Record&gt;(entity =>
+    /// {
+    ///     entity.Property(e => e.UnhashedKey).HasEphemeralExpression();
+    ///     entity.Property(e => e.HashedKey).HasMaterializedExpression("sipHash64(UnhashedKey)");
+    /// });
+    /// </code>
+    /// </example>
+    public static PropertyBuilder<TProperty> HasEphemeralExpression<TProperty>(
+        this PropertyBuilder<TProperty> propertyBuilder,
+        string? defaultExpression = null)
+    {
+        ArgumentNullException.ThrowIfNull(propertyBuilder);
+
+        ApplyEphemeralConfiguration(propertyBuilder, defaultExpression);
+        return propertyBuilder;
+    }
+
+    /// <summary>
+    /// Configures the property as a ClickHouse EPHEMERAL column (non-generic).
+    /// </summary>
+    public static PropertyBuilder HasEphemeralExpression(
+        this PropertyBuilder propertyBuilder,
+        string? defaultExpression = null)
+    {
+        ArgumentNullException.ThrowIfNull(propertyBuilder);
+
+        ApplyEphemeralConfiguration(propertyBuilder, defaultExpression);
+        return propertyBuilder;
+    }
+
+    private static void ApplyEphemeralConfiguration(PropertyBuilder propertyBuilder, string? defaultExpression)
+    {
+        var normalized = string.IsNullOrWhiteSpace(defaultExpression) ? null : defaultExpression;
+
+        propertyBuilder.HasAnnotation(ClickHouseAnnotationNames.EphemeralExpression, normalized);
+        propertyBuilder.Metadata.SetBeforeSaveBehavior(PropertySaveBehavior.Save);
+        propertyBuilder.Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Ignore);
+        propertyBuilder.ValueGeneratedNever();
     }
 
     #endregion

@@ -56,7 +56,12 @@ public sealed class TempTableHandle<T> : IAsyncDisposable where T : class
     public IQueryable<T> Query()
     {
         ThrowIfDisposed();
+        // QuotedTableName is produced by ISqlGenerationHelper.DelimitIdentifier (see ClickHouseTempTableManager),
+        // so the identifier is already quoted/escaped. Table-name identifiers cannot be passed as SQL parameters,
+        // so FromSql/parameterization isn't an option here.
+#pragma warning disable EF1002 // Risk of vulnerability to SQL injection.
         return _context.Set<T>().FromSqlRaw($"SELECT * FROM {QuotedTableName}");
+#pragma warning restore EF1002
     }
 
     /// <summary>
@@ -113,9 +118,19 @@ public sealed class TempTableHandle<T> : IAsyncDisposable where T : class
             command.CommandText = $"DROP TABLE IF EXISTS {QuotedTableName}";
             await command.ExecuteNonQueryAsync();
         }
+        catch
+        {
+            // DROP TABLE here is best-effort cleanup. A connectivity-class
+            // failure (server gone, transient socket error) shouldn't shadow
+            // whatever exception the caller is already handling in the
+            // `finally { await handle.DisposeAsync(); }` pattern. The IF
+            // EXISTS guard means there's no useful information to surface
+            // beyond the connectivity error itself.
+        }
         finally
         {
-            await _relationalConnection.CloseAsync();
+            try { await _relationalConnection.CloseAsync(); }
+            catch { /* same rationale — best-effort. */ }
         }
     }
 

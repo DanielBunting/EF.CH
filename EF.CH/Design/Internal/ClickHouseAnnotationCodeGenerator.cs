@@ -1,6 +1,7 @@
 using System.Reflection;
 using EF.CH.Extensions;
 using EF.CH.Metadata;
+using EF.CH.Metadata.Internal;
 using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -90,6 +91,21 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
             nameof(ClickHouseEntityTypeBuilderExtensions.HasTtl),
             [typeof(EntityTypeBuilder), typeof(string)])!;
 
+    private static readonly MethodInfo WithMergeTreePrimaryKeyMethodInfo
+        = typeof(ClickHouseEntityTypeBuilderExtensions).GetRuntimeMethod(
+            nameof(ClickHouseEntityTypeBuilderExtensions.WithMergeTreePrimaryKey),
+            [typeof(EntityTypeBuilder), typeof(string[])])!;
+
+    private static readonly MethodInfo HasEngineSettingsMethodInfo
+        = typeof(ClickHouseEntityTypeBuilderExtensions).GetRuntimeMethod(
+            nameof(ClickHouseEntityTypeBuilderExtensions.HasEngineSettings),
+            [typeof(EntityTypeBuilder), typeof(IDictionary<string, string>)])!;
+
+    private static readonly MethodInfo HasReplicationMethodInfo
+        = typeof(ClickHouseEntityTypeBuilderExtensions).GetRuntimeMethod(
+            nameof(ClickHouseEntityTypeBuilderExtensions.HasReplication),
+            [typeof(EntityTypeBuilder), typeof(string), typeof(string)])!;
+
     #endregion
 
     #region MethodInfo References - Property Level
@@ -141,18 +157,18 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
     /// </summary>
     private static readonly HashSet<string> SupportedEngines =
     [
-        "MergeTree",
-        "ReplacingMergeTree",
-        "SummingMergeTree",
-        "AggregatingMergeTree",
-        "CollapsingMergeTree",
-        "VersionedCollapsingMergeTree",
-        "Null",
-        "Distributed",
-        "Memory",
-        "Log",
-        "TinyLog",
-        "StripeLog"
+        ClickHouseEngineNames.MergeTree,
+        ClickHouseEngineNames.ReplacingMergeTree,
+        ClickHouseEngineNames.SummingMergeTree,
+        ClickHouseEngineNames.AggregatingMergeTree,
+        ClickHouseEngineNames.CollapsingMergeTree,
+        ClickHouseEngineNames.VersionedCollapsingMergeTree,
+        ClickHouseEngineNames.Null,
+        ClickHouseEngineNames.Distributed,
+        ClickHouseEngineNames.Memory,
+        ClickHouseEngineNames.Log,
+        ClickHouseEngineNames.TinyLog,
+        ClickHouseEngineNames.StripeLog
     ];
 
     public ClickHouseAnnotationCodeGenerator(AnnotationCodeGeneratorDependencies dependencies)
@@ -207,11 +223,11 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
 
                 switch (engine)
                 {
-                    case "MergeTree":
-                        calls.Add(new MethodCallCodeFragment(UseMergeTreeMethodInfo, orderBy.Cast<object>().ToArray()));
+                    case ClickHouseEngineNames.MergeTree:
+                        calls.Add(new MethodCallCodeFragment(UseMergeTreeMethodInfo, [.. orderBy]));
                         break;
 
-                    case "ReplacingMergeTree":
+                    case ClickHouseEngineNames.ReplacingMergeTree:
                         if (versionColumn is not null)
                         {
                             calls.Add(new MethodCallCodeFragment(UseReplacingMergeTreeWithVersionMethodInfo, versionColumn, orderBy));
@@ -219,19 +235,19 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
                         }
                         else
                         {
-                            calls.Add(new MethodCallCodeFragment(UseReplacingMergeTreeMethodInfo, orderBy.Cast<object>().ToArray()));
+                            calls.Add(new MethodCallCodeFragment(UseReplacingMergeTreeMethodInfo, [.. orderBy]));
                         }
                         break;
 
-                    case "SummingMergeTree":
-                        calls.Add(new MethodCallCodeFragment(UseSummingMergeTreeMethodInfo, orderBy.Cast<object>().ToArray()));
+                    case ClickHouseEngineNames.SummingMergeTree:
+                        calls.Add(new MethodCallCodeFragment(UseSummingMergeTreeMethodInfo, [.. orderBy]));
                         break;
 
-                    case "AggregatingMergeTree":
-                        calls.Add(new MethodCallCodeFragment(UseAggregatingMergeTreeMethodInfo, orderBy.Cast<object>().ToArray()));
+                    case ClickHouseEngineNames.AggregatingMergeTree:
+                        calls.Add(new MethodCallCodeFragment(UseAggregatingMergeTreeMethodInfo, [.. orderBy]));
                         break;
 
-                    case "CollapsingMergeTree":
+                    case ClickHouseEngineNames.CollapsingMergeTree:
                         if (signColumn is null)
                         {
                             throw new InvalidOperationException(
@@ -241,7 +257,7 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
                         annotations.Remove(ClickHouseAnnotationNames.SignColumn);
                         break;
 
-                    case "VersionedCollapsingMergeTree":
+                    case ClickHouseEngineNames.VersionedCollapsingMergeTree:
                         if (signColumn is null)
                         {
                             throw new InvalidOperationException(
@@ -265,11 +281,11 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
             {
                 MethodInfo? engineMethod = engine switch
                 {
-                    "Null" => UseNullEngineMethodInfo,
-                    "Memory" => UseMemoryEngineMethodInfo,
-                    "Log" => UseLogEngineMethodInfo,
-                    "TinyLog" => UseTinyLogEngineMethodInfo,
-                    "StripeLog" => UseStripeLogEngineMethodInfo,
+                    ClickHouseEngineNames.Null => UseNullEngineMethodInfo,
+                    ClickHouseEngineNames.Memory => UseMemoryEngineMethodInfo,
+                    ClickHouseEngineNames.Log => UseLogEngineMethodInfo,
+                    ClickHouseEngineNames.TinyLog => UseTinyLogEngineMethodInfo,
+                    ClickHouseEngineNames.StripeLog => UseStripeLogEngineMethodInfo,
                     _ => null
                 };
 
@@ -303,6 +319,43 @@ public class ClickHouseAnnotationCodeGenerator : AnnotationCodeGenerator
         {
             calls.Add(new MethodCallCodeFragment(HasTtlMethodInfo, ttl));
             annotations.Remove(ClickHouseAnnotationNames.Ttl);
+        }
+
+        // Handle PrimaryKey (only present when it differs from ORDER BY — see ClickHouseDatabaseModelFactory)
+        if (annotations.TryGetValue(ClickHouseAnnotationNames.PrimaryKey, out var primaryKeyAnnotation)
+            && primaryKeyAnnotation.Value is string[] primaryKeyColumns
+            && primaryKeyColumns.Length > 0)
+        {
+            calls.Add(new MethodCallCodeFragment(WithMergeTreePrimaryKeyMethodInfo, [primaryKeyColumns]));
+            annotations.Remove(ClickHouseAnnotationNames.PrimaryKey);
+        }
+
+        // Handle EngineSettings — round-trip the dictionary so scaffolded migrations
+        // re-emit a HasEngineSettings(...) call instead of leaving a raw HasAnnotation.
+        if (annotations.TryGetValue(ClickHouseAnnotationNames.Settings, out var settingsAnnotation)
+            && settingsAnnotation.Value is IDictionary<string, string> settings
+            && settings.Count > 0)
+        {
+            calls.Add(new MethodCallCodeFragment(HasEngineSettingsMethodInfo, settings));
+            annotations.Remove(ClickHouseAnnotationNames.Settings);
+        }
+
+        // Handle replication — emitted by WithReplication on the MergeTree-family
+        // builders. Round-trips ReplicatedPath + ReplicaName as a single
+        // HasReplication(zooKeeperPath, replicaName) call. IsReplicated is
+        // implied by the presence of the path; consumed alongside.
+        if (annotations.TryGetValue(ClickHouseAnnotationNames.ReplicatedPath, out var replicatedPathAnnotation)
+            && replicatedPathAnnotation.Value is string zooKeeperPath
+            && !string.IsNullOrWhiteSpace(zooKeeperPath))
+        {
+            var replicaName = annotations.TryGetValue(ClickHouseAnnotationNames.ReplicaName, out var replicaNameAnnotation)
+                ? replicaNameAnnotation.Value as string ?? "{replica}"
+                : "{replica}";
+
+            calls.Add(new MethodCallCodeFragment(HasReplicationMethodInfo, zooKeeperPath, replicaName));
+            annotations.Remove(ClickHouseAnnotationNames.ReplicatedPath);
+            annotations.Remove(ClickHouseAnnotationNames.ReplicaName);
+            annotations.Remove(ClickHouseAnnotationNames.IsReplicated);
         }
 
         return calls;

@@ -92,92 +92,44 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
         return base.VisitExtension(extensionExpression);
     }
 
+    // ArrayJoin and AsofJoin are rewritten by ClickHouseQueryTranslationPreprocessor
+    // before they reach this visitor and so don't appear here.
+    private static readonly Dictionary<MethodInfo, Func<ClickHouseQueryableMethodTranslatingExpressionVisitor, MethodCallExpression, Expression>> GenericMethodHandlers = new()
+    {
+        [ClickHouseQueryableExtensions.FinalMethodInfo] = (v, e) => v.TranslateFinal(e),
+        [ClickHouseQueryableExtensions.SampleMethodInfo] = (v, e) => v.TranslateSample(e, hasOffset: false),
+        [ClickHouseQueryableExtensions.SampleWithOffsetMethodInfo] = (v, e) => v.TranslateSample(e, hasOffset: true),
+        [ClickHouseQueryableExtensions.WithSettingMethodInfo] = (v, e) => v.TranslateWithSetting(e),
+        // PreWhere is rewritten to Where(PreWhereMarker(...)) by the preprocessor;
+        // the SqlTranslator lifts the marker into _options.PreWhereExpression.
+        [ClickHouseQueryableExtensions.LimitByMethodInfo] = (v, e) => v.TranslateLimitBy(e, hasOffset: false),
+        [ClickHouseQueryableExtensions.LimitByWithOffsetMethodInfo] = (v, e) => v.TranslateLimitBy(e, hasOffset: true),
+        [ClickHouseQueryableExtensions.WithRollupMethodInfo] = (v, e) => v.TranslateGroupByModifier(e, GroupByModifier.Rollup),
+        [ClickHouseQueryableExtensions.WithCubeMethodInfo] = (v, e) => v.TranslateGroupByModifier(e, GroupByModifier.Cube),
+        [ClickHouseQueryableExtensions.WithTotalsMethodInfo] = (v, e) => v.TranslateGroupByModifier(e, GroupByModifier.Totals),
+        [ClickHouseQueryableExtensions.AsSingleCteMethodInfo] = (v, e) => v.TranslateAsCte(e),
+        [ClickHouseQueryableExtensions.WithRawFilterMethodInfo] = (v, e) => v.TranslateWithRawFilter(e),
+    };
+
     /// <summary>
     /// Handles ClickHouse-specific extension methods like Final() and Sample().
     /// </summary>
     protected override Expression VisitMethodCall(MethodCallExpression methodCallExpression)
     {
-        var method = methodCallExpression.Method;
-
-        // Handle Final() extension method
-        if (method.IsGenericMethod &&
-            method.GetGenericMethodDefinition() == ClickHouseQueryableExtensions.FinalMethodInfo)
+        if (methodCallExpression.Method.IsGenericMethod)
         {
-            return TranslateFinal(methodCallExpression);
-        }
+            var genericDef = methodCallExpression.Method.GetGenericMethodDefinition();
 
-        // Handle Sample() extension methods
-        if (method.IsGenericMethod)
-        {
-            var genericDef = method.GetGenericMethodDefinition();
-            if (genericDef == ClickHouseQueryableExtensions.SampleMethodInfo)
+            if (GenericMethodHandlers.TryGetValue(genericDef, out var handler))
             {
-                return TranslateSample(methodCallExpression, hasOffset: false);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.SampleWithOffsetMethodInfo)
-            {
-                return TranslateSample(methodCallExpression, hasOffset: true);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.WithSettingsMethodInfo)
-            {
-                return TranslateWithSettings(methodCallExpression);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.WithSettingMethodInfo)
-            {
-                return TranslateWithSetting(methodCallExpression);
+                return handler(this, methodCallExpression);
             }
 
-            // Handle unified Interpolate extension methods
             if (InterpolateExtensions.AllMethodInfos.Contains(genericDef))
             {
                 return TranslateInterpolate(methodCallExpression);
             }
-
-            // Handle PreWhere extension method
-            if (genericDef == ClickHouseQueryableExtensions.PreWhereMethodInfo)
-            {
-                return TranslatePreWhere(methodCallExpression);
-            }
-
-            // Handle LimitBy extension methods
-            if (genericDef == ClickHouseQueryableExtensions.LimitByMethodInfo)
-            {
-                return TranslateLimitBy(methodCallExpression, hasOffset: false);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.LimitByWithOffsetMethodInfo)
-            {
-                return TranslateLimitBy(methodCallExpression, hasOffset: true);
-            }
-
-            // Handle GROUP BY modifiers
-            if (genericDef == ClickHouseQueryableExtensions.WithRollupMethodInfo)
-            {
-                return TranslateGroupByModifier(methodCallExpression, GroupByModifier.Rollup);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.WithCubeMethodInfo)
-            {
-                return TranslateGroupByModifier(methodCallExpression, GroupByModifier.Cube);
-            }
-            if (genericDef == ClickHouseQueryableExtensions.WithTotalsMethodInfo)
-            {
-                return TranslateGroupByModifier(methodCallExpression, GroupByModifier.Totals);
-            }
-
-            // Handle AsCte extension method
-            if (genericDef == ClickHouseQueryableExtensions.AsCteMethodInfo)
-            {
-                return TranslateAsCte(methodCallExpression);
-            }
-
-            // Handle WithRawFilter extension method
-            if (genericDef == ClickHouseQueryableExtensions.WithRawFilterMethodInfo)
-            {
-                return TranslateWithRawFilter(methodCallExpression);
-            }
-
-            // Note: ArrayJoin and AsofJoin are rewritten by ClickHouseQueryTranslationPreprocessor
-            // before they reach this visitor, so they don't need handling here.
-}
+        }
 
         return base.VisitMethodCall(methodCallExpression);
     }
@@ -225,28 +177,6 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
                     $"Sample offset must be a constant value. Got expression type: {offsetArg.GetType().Name}");
             }
             _options.SampleOffset = offsetValue;
-        }
-
-        return source;
-    }
-
-    /// <summary>
-    /// Translates the WithSettings() extension method.
-    /// Stores settings in the query options to be applied during SQL generation.
-    /// </summary>
-    private Expression TranslateWithSettings(MethodCallExpression methodCallExpression)
-    {
-        var source = Visit(methodCallExpression.Arguments[0]);
-
-        var settingsArg = methodCallExpression.Arguments[1];
-        if (!TryGetConstantValue<IDictionary<string, object>>(settingsArg, out var settings))
-        {
-            throw new InvalidOperationException("WithSettings argument must be a constant dictionary.");
-        }
-
-        foreach (var kvp in settings)
-        {
-            _options.QuerySettings[kvp.Key] = kvp.Value;
         }
 
         return source;
@@ -415,45 +345,6 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
     }
 
     /// <summary>
-    /// Translates the PreWhere() extension method.
-    /// Uses the same predicate translation as Where() but stores separately for PREWHERE clause generation.
-    /// </summary>
-    private Expression TranslatePreWhere(MethodCallExpression methodCallExpression)
-    {
-        // Visit the source to get the translated query
-        var source = Visit(methodCallExpression.Arguments[0]);
-
-        if (source is not ShapedQueryExpression shapedQuery)
-        {
-            throw new InvalidOperationException("PreWhere can only be applied to a query source.");
-        }
-
-        // Get the predicate lambda
-        var predicateLambda = UnwrapLambda(methodCallExpression.Arguments[1]);
-
-        // Translate the predicate using EF Core's infrastructure
-        var translatedPredicate = TranslateLambdaExpression(shapedQuery, predicateLambda);
-
-        if (translatedPredicate == null)
-        {
-            throw new InvalidOperationException(
-                "Could not translate PREWHERE predicate to SQL. " +
-                "Ensure all expressions are server-evaluable.");
-        }
-
-        // Store for SQL generation - only one PreWhere call per query
-        if (_options.PreWhereExpression != null)
-        {
-            throw new InvalidOperationException(
-                "PreWhere can only be called once per query. Combine conditions in a single PreWhere call.");
-        }
-
-        _options.PreWhereExpression = translatedPredicate;
-
-        return source;
-    }
-
-    /// <summary>
     /// Translates the AsCte() extension method.
     /// Stores the CTE name in options; actual extraction happens in postprocessor.
     /// </summary>
@@ -464,7 +355,7 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
         var nameArg = methodCallExpression.Arguments[1];
         if (!TryGetConstantValue<string>(nameArg, out var name))
         {
-            throw new InvalidOperationException("AsCte name must be a constant string.");
+            throw new InvalidOperationException("AsSingleCte name must be a constant string.");
         }
 
         if (string.IsNullOrWhiteSpace(name))
@@ -475,7 +366,9 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
         if (_options.PendingCteName != null)
         {
             throw new InvalidOperationException(
-                $"Cannot define multiple CTEs in a single query. Already defined CTE '{_options.PendingCteName}'.");
+                $"AsSingleCte supports a single CTE per query (already defined CTE " +
+                $"'{_options.PendingCteName}'). Multi-CTE support is reserved for a " +
+                $"future release under the name AsCte.");
         }
 
         _options.PendingCteName = name;
@@ -529,7 +422,7 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
 
     /// <summary>
     /// Translates the LimitBy() extension method.
-    /// Extracts limit, optional offset, and key selector columns for LIMIT BY clause.
+    /// Argument order: (source, keySelector, limit) or (source, keySelector, limit, offset).
     /// </summary>
     private Expression TranslateLimitBy(MethodCallExpression methodCallExpression, bool hasOffset)
     {
@@ -541,29 +434,24 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
             throw new InvalidOperationException("LimitBy can only be applied to a query source.");
         }
 
-        int argIndex = 1;
+        // Extract key selector lambda (arg 1)
+        var keySelectorLambda = UnwrapLambda(methodCallExpression.Arguments[1]);
 
-        // Extract offset if present
-        if (hasOffset)
-        {
-            if (!TryGetConstantValue<int>(methodCallExpression.Arguments[argIndex], out var offset))
-            {
-                throw new InvalidOperationException("LimitBy offset must be a constant value.");
-            }
-            _options.LimitByOffset = offset;
-            argIndex++;
-        }
-
-        // Extract limit
-        if (!TryGetConstantValue<int>(methodCallExpression.Arguments[argIndex], out var limit))
+        // Extract limit (arg 2)
+        if (!TryGetConstantValue<int>(methodCallExpression.Arguments[2], out var limit))
         {
             throw new InvalidOperationException("LimitBy limit must be a constant value.");
         }
         _options.LimitByLimit = limit;
-        argIndex++;
 
-        // Extract key selector lambda
-        var keySelectorLambda = UnwrapLambda(methodCallExpression.Arguments[argIndex]);
+        if (hasOffset)
+        {
+            if (!TryGetConstantValue<int>(methodCallExpression.Arguments[3], out var offset))
+            {
+                throw new InvalidOperationException("LimitBy offset must be a constant value.");
+            }
+            _options.LimitByOffset = offset;
+        }
 
         // Translate the key selector to SQL expressions
         var keyExpressions = TranslateLimitByKeySelector(shapedQuery, keySelectorLambda);
