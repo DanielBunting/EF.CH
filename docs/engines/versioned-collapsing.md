@@ -7,10 +7,9 @@ VersionedCollapsingMergeTree extends CollapsingMergeTree to handle out-of-order 
 ```csharp
 modelBuilder.Entity<UserSession>(entity =>
 {
-    entity.UseVersionedCollapsingMergeTree(
-        x => x.Sign,                        // sign column (sbyte)
-        x => x.Version,                     // version column
-        x => new { x.UserId });             // ORDER BY key
+    entity.UseVersionedCollapsingMergeTree(x => new { x.UserId })   // ORDER BY key
+        .WithSign(x => x.Sign)                                      // sign column (sbyte)
+        .WithVersion(x => x.Version);                               // version column
 });
 ```
 
@@ -75,10 +74,9 @@ ORDER BY ("UserId")
 ## Multiple ORDER BY Columns
 
 ```csharp
-entity.UseVersionedCollapsingMergeTree(
-    x => x.Sign,
-    x => x.Version,
-    x => new { x.UserId, x.EventTime });
+entity.UseVersionedCollapsingMergeTree(x => new { x.UserId, x.EventTime })
+    .WithSign(x => x.Sign)
+    .WithVersion(x => x.Version);
 ```
 
 ```sql
@@ -137,10 +135,9 @@ modelBuilder.Entity<AccountBalance>(entity =>
     entity.ToTable("account_balances");
     entity.HasNoKey();
 
-    entity.UseVersionedCollapsingMergeTree(
-        x => x.Sign,
-        x => x.Version,
-        x => new { x.AccountId })
+    entity.UseVersionedCollapsingMergeTree(x => new { x.AccountId })
+        .WithSign(x => x.Sign)
+        .WithVersion(x => x.Version)
         .HasPartitionBy(x => x.Version, PartitionGranularity.Month);
 });
 ```

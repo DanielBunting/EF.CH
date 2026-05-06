@@ -21,7 +21,7 @@ await context.Database.CreateParameterizedViewAsync(
 Generated DDL:
 
 ```sql
-CREATE VIEW "user_events_view" AS
+CREATE VIEW IF NOT EXISTS "user_events_view" AS
 SELECT event_id, event_type, user_id, timestamp
 FROM events
 WHERE user_id = {user_id:UInt64}
@@ -30,29 +30,18 @@ WHERE user_id = {user_id:UInt64}
 
 The `{name:Type}` syntax is ClickHouse's native parameter placeholder format. Common types include `UInt64`, `String`, `DateTime`, `Date`, `UUID`, `Float64`.
 
-### Idempotent Creation
-
-Pass `ifNotExists: true` to avoid errors if the view already exists.
-
-```csharp
-await context.Database.CreateParameterizedViewAsync(
-    "user_events_view",
-    "SELECT * FROM events WHERE user_id = {user_id:UInt64}",
-    ifNotExists: true
-);
-```
+Creation is always safe: the SQL emitted is `CREATE VIEW IF NOT EXISTS`, so calling `CreateParameterizedViewAsync` for an existing view is a no-op.
 
 ## Dropping a View
 
+Two methods are available, with different semantics when the view does not exist:
+
 ```csharp
+// Throws if the view does not exist.
 await context.Database.DropParameterizedViewAsync("user_events_view");
-```
 
-The `ifExists` parameter defaults to `true`, so dropping a non-existent view does not throw.
-
-```csharp
-// Explicit control
-await context.Database.DropParameterizedViewAsync("user_events_view", ifExists: false);
+// Silent if the view does not exist.
+await context.Database.DropParameterizedViewIfExistsAsync("user_events_view");
 ```
 
 ## Querying a View

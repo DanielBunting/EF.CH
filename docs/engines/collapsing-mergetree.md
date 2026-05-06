@@ -7,9 +7,8 @@ CollapsingMergeTree tracks state changes through a sign column. Rows with `Sign 
 ```csharp
 modelBuilder.Entity<UserSession>(entity =>
 {
-    entity.UseCollapsingMergeTree(
-        x => x.Sign,                        // sign column (sbyte)
-        x => new { x.UserId });             // ORDER BY key
+    entity.UseCollapsingMergeTree(x => new { x.UserId })   // ORDER BY key
+        .WithSign(x => x.Sign);                            // sign column (sbyte)
 });
 ```
 
@@ -81,7 +80,8 @@ ORDER BY ("UserId")
 ## Multiple ORDER BY Columns
 
 ```csharp
-entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId, x.EventTime });
+entity.UseCollapsingMergeTree(x => new { x.UserId, x.EventTime })
+    .WithSign(x => x.Sign);
 ```
 
 ```sql
@@ -145,7 +145,8 @@ modelBuilder.Entity<SessionState>(entity =>
     entity.ToTable("session_states");
     entity.HasNoKey();
 
-    entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId })
+    entity.UseCollapsingMergeTree(x => new { x.UserId })
+        .WithSign(x => x.Sign)
         .HasPartitionBy(x => x.SessionStart, PartitionGranularity.Month);
 });
 ```

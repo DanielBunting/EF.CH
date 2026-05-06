@@ -1,6 +1,6 @@
 # Common Table Expressions (CTEs)
 
-EF.CH supports Common Table Expressions via the `AsCte()` extension method, which wraps a subquery as a named CTE in the `WITH` clause.
+EF.CH supports Common Table Expressions via the `AsSingleCte()` extension method, which wraps a subquery as a named CTE in the `WITH` clause.
 
 ## Basic Usage
 
@@ -9,7 +9,7 @@ using EF.CH.Extensions;
 
 var result = await context.Events
     .Where(e => e.Category == "electronics")
-    .AsCte("filtered")
+    .AsSingleCte("filtered")
     .OrderByDescending(e => e.Amount)
     .Take(10)
     .ToListAsync();
@@ -25,11 +25,11 @@ SELECT ... FROM "filtered" ORDER BY "Amount" DESC LIMIT 10
 
 ## How It Works
 
-1. **`AsCte("name")`** marks the preceding query as a CTE candidate
+1. **`AsSingleCte("name")`** marks the preceding query as a CTE candidate
 2. During query translation, the subquery is extracted and stored as a CTE definition
 3. The SQL generator prepends the `WITH` clause and replaces the subquery with a CTE reference
 
-Operations before `AsCte()` become the CTE body. Operations after `AsCte()` operate on the CTE reference.
+Operations before `AsSingleCte()` become the CTE body. Operations after `AsSingleCte()` operate on the CTE reference.
 
 ## Examples
 
@@ -38,7 +38,7 @@ Operations before `AsCte()` become the CTE body. Operations after `AsCte()` oper
 ```csharp
 var recentPurchases = await context.Events
     .Where(e => e.EventType == "purchase" && e.CreatedAt > cutoff)
-    .AsCte("recent_purchases")
+    .AsSingleCte("recent_purchases")
     .OrderByDescending(e => e.Amount)
     .Take(10)
     .ToListAsync();
@@ -49,7 +49,7 @@ var recentPurchases = await context.Events
 ```csharp
 var highValue = await context.Events
     .Where(e => e.Amount > 200 && e.EventType != "logout")
-    .AsCte("high_value")
+    .AsSingleCte("high_value")
     .OrderBy(e => e.Region)
     .ThenByDescending(e => e.Amount)
     .ToListAsync();
@@ -57,11 +57,11 @@ var highValue = await context.Events
 
 ### Direct Table as CTE
 
-When `AsCte()` is called without preceding operators, the table itself becomes the CTE body:
+When `AsSingleCte()` is called without preceding operators, the table itself becomes the CTE body:
 
 ```csharp
 var all = await context.Events
-    .AsCte("all_events")
+    .AsSingleCte("all_events")
     .OrderBy(e => e.CreatedAt)
     .Take(100)
     .ToListAsync();
@@ -81,17 +81,17 @@ CTE names must be non-null and non-empty:
 
 ```csharp
 // Valid
-context.Events.AsCte("recent_events")
-context.Events.AsCte("filtered")
+context.Events.AsSingleCte("recent_events")
+context.Events.AsSingleCte("filtered")
 
 // Invalid - throws ArgumentException
-context.Events.AsCte("")
-context.Events.AsCte(null!)
+context.Events.AsSingleCte("")
+context.Events.AsSingleCte(null!)
 ```
 
 ## Scope and Limitations
 
-- **Single CTE per query**: Each query supports one `AsCte()` call. Multi-CTE support (multiple WITH clauses) is planned for a future version
+- **Single CTE per query**: Each query supports one `AsSingleCte()` call. Multi-CTE support (multiple WITH clauses) is planned for a future version
 - **No recursive CTEs**: ClickHouse has limited recursive CTE support, and this is not currently implemented
 - **No CTE reuse**: The CTE is referenced once in the FROM clause. Self-joins or multiple references to the same CTE are not supported yet
 - **No joins in UPDATE**: CTEs cannot be used with `ExecuteUpdateAsync` or `ExecuteDeleteAsync`
@@ -126,7 +126,7 @@ var cutoff = DateTime.UtcNow.AddDays(-7);
 
 var topPurchases = await context.Events
     .Where(e => e.EventType == "purchase" && e.CreatedAt > cutoff)
-    .AsCte("recent_purchases")
+    .AsSingleCte("recent_purchases")
     .OrderByDescending(e => e.Amount)
     .Take(10)
     .ToListAsync();
@@ -134,7 +134,7 @@ var topPurchases = await context.Events
 // CTE with complex filtering
 var highValueByRegion = await context.Events
     .Where(e => e.Amount > 200 && e.EventType != "logout")
-    .AsCte("high_value")
+    .AsSingleCte("high_value")
     .OrderBy(e => e.Region)
     .ThenByDescending(e => e.Amount)
     .ToListAsync();

@@ -7,9 +7,8 @@ ReplacingMergeTree deduplicates rows with the same ORDER BY key during backgroun
 ```csharp
 modelBuilder.Entity<User>(entity =>
 {
-    entity.UseReplacingMergeTree(
-        x => x.Version,         // version column for deduplication
-        x => new { x.Id });     // ORDER BY key
+    entity.UseReplacingMergeTree(x => new { x.Id })   // ORDER BY key
+        .WithVersion(x => x.Version);                 // version column for deduplication
 });
 ```
 
@@ -46,10 +45,9 @@ The `isDeleted` parameter enables physical deletion during merges. When the winn
 ```csharp
 modelBuilder.Entity<User>(entity =>
 {
-    entity.UseReplacingMergeTree(
-        x => x.Version,       // version column
-        x => x.IsDeleted,     // is_deleted column (UInt8)
-        x => new { x.Id });   // ORDER BY key
+    entity.UseReplacingMergeTree(x => new { x.Id })   // ORDER BY key
+        .WithVersion(x => x.Version)                  // version column
+        .WithIsDeleted(x => x.IsDeleted);             // is_deleted column (UInt8)
 });
 ```
 
@@ -121,10 +119,9 @@ modelBuilder.Entity<Product>(entity =>
     entity.ToTable("products");
     entity.HasKey(e => e.Id);
 
-    entity.UseReplacingMergeTree(
-        x => x.Version,
-        x => x.IsDeleted,
-        x => new { x.Id })
+    entity.UseReplacingMergeTree(x => new { x.Id })
+        .WithVersion(x => x.Version)
+        .WithIsDeleted(x => x.IsDeleted)
         .HasPartitionBy(x => x.UpdatedAt, PartitionGranularity.Month);
 });
 ```

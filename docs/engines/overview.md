@@ -51,10 +51,10 @@ Do you need to store data?
 | Engine | Use Case | Key Feature | EF.CH API |
 |--------|----------|-------------|-----------|
 | **MergeTree** | General analytics, logs, events | Columnar storage with ORDER BY | `UseMergeTree(x => new { x.Col1, x.Col2 })` |
-| **ReplacingMergeTree** | Latest state per key | Row deduplication by version | `UseReplacingMergeTree(x => x.Version, x => new { x.Id })` |
+| **ReplacingMergeTree** | Latest state per key | Row deduplication by version | `UseReplacingMergeTree(x => new { x.Id }).WithVersion(x => x.Version)` |
 | **SummingMergeTree** | Counters, running totals | Auto-sums numeric columns on merge | `UseSummingMergeTree(x => new { x.Hour, x.Category })` |
 | **AggregatingMergeTree** | Pre-aggregated dashboards | Stores intermediate aggregate states | `UseAggregatingMergeTree(x => x.Timestamp)` |
-| **CollapsingMergeTree** | Mutable state with ordered writes | +1/-1 sign column for state tracking | `UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId })` |
+| **CollapsingMergeTree** | Mutable state with ordered writes | +1/-1 sign column for state tracking | `UseCollapsingMergeTree(x => new { x.UserId }).WithSign(x => x.Sign)` |
 | **VersionedCollapsingMergeTree** | Mutable state with unordered writes | Sign + version for out-of-order collapsing | `UseVersionedCollapsingMergeTree(x => new { x.UserId }).WithSign(...).WithVersion(...)` |
 | Replicated MergeTree family | Multi-node replication for any of the above | Add ZooKeeper / Keeper replication | Chain `.WithReplication("/path", "{replica}")` on any `Use*MergeTree` builder |
 | **Memory** | Temporary/lookup tables | RAM-only, lost on restart | `UseMemoryEngine()` |
@@ -87,7 +87,8 @@ Extends MergeTree with row deduplication. During background merges, rows with th
 **When to use:** Tables that model mutable state (user profiles, product catalog, configuration) where you want "last write wins" semantics.
 
 ```csharp
-entity.UseReplacingMergeTree(x => x.Version, x => new { x.UserId });
+entity.UseReplacingMergeTree(x => new { x.UserId })
+    .WithVersion(x => x.Version);
 ```
 
 > **Note:** Without `.Final()`, queries may return duplicate rows from unmerged parts. Always use `.Final()` when you need the latest state.
@@ -125,7 +126,8 @@ Uses a sign column (`+1` for insert, `-1` for cancel) to track state changes. Du
 **When to use:** State tracking where you control the insert order (e.g., session state, inventory levels with ordered event processing).
 
 ```csharp
-entity.UseCollapsingMergeTree(x => x.Sign, x => new { x.UserId });
+entity.UseCollapsingMergeTree(x => new { x.UserId })
+    .WithSign(x => x.Sign);
 ```
 
 See [CollapsingMergeTree](collapsing-mergetree.md) for the insert protocol.

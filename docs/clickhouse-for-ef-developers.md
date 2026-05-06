@@ -134,7 +134,7 @@ Choose ORDER BY columns based on your most frequent `WHERE` and `GROUP BY` patte
 | Table-valued parameters | Temporary tables | `query.ToTempTableAsync(context)` |
 | Materialized/indexed views | Materialized views (first-class) | `entity.AsMaterializedView<TView, TSource>(query)` |
 | `COUNT(DISTINCT col)` | `uniq()` (approximate) or `uniqExact()` (exact) | `group.Uniq(x => x.Col)` or `group.UniqExact(x => x.Col)` |
-| `ROW_NUMBER() OVER(...)` | `LIMIT N BY columns` | `.LimitBy(5, x => x.Category)` |
+| `ROW_NUMBER() OVER(...)` | `LIMIT N BY columns` | `.LimitBy(x => x.Category, 5)` |
 
 ## Anti-Patterns to Avoid
 
