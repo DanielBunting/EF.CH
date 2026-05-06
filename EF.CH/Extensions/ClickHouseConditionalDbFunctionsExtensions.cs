@@ -11,7 +11,7 @@ namespace EF.CH.Extensions;
 /// EF Core already lowers C# ternary chains (<c>a ? b : c</c>) and switch
 /// expressions to <c>CASE WHEN … END</c>, which ClickHouse parses correctly,
 /// so a dedicated single-condition <c>If(cond, then, else)</c> would just
-/// duplicate the standard surface. <see cref="MultiIf"/> is the value-add:
+/// duplicate the standard surface. <see cref="MultiIf{T}(DbFunctions, bool, T, T)"/> is the value-add:
 /// it emits ClickHouse's compact <c>multiIf(c1, v1, c2, v2, …, default)</c>
 /// form, which the server can short-circuit and which reads more naturally
 /// than nested ternaries for many-branch conditionals.

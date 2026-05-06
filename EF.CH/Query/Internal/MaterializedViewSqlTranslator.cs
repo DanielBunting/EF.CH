@@ -339,7 +339,7 @@ internal class MaterializedViewExpressionVisitor : ExpressionVisitor
     /// operator's lambda parameter resolves member access through it.
     /// Single-source MVs (no Join in the chain) are unaffected — alias emission
     /// is gated on <c>HasJoins</c> in <see cref="TranslateMemberAccess"/> and the
-    /// <c>FROM</c> assembly in <see cref="Translate{TResult}"/>.
+    /// <c>FROM</c> assembly in <see cref="MaterializedViewSqlTranslator.Translate(System.Linq.Expressions.LambdaExpression)"/>.
     /// </summary>
     private Expression VisitJoin(MethodCallExpression node, string kind)
     {

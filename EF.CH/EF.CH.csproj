@@ -10,7 +10,7 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>EF.CH</PackageId>
-    <Version>0.1.0</Version>
+    <Version>10.1.0</Version>
     <Authors>Daniel Bunting</Authors>
     <Description>Entity Framework Core provider for ClickHouse</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
