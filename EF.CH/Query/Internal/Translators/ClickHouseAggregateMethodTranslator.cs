@@ -825,7 +825,7 @@ public class ClickHouseAggregateMethodCallTranslator
     /// <item>Nullable target, different width (<c>int?</c>, <c>short?</c>, …): emit
     /// <c>CAST(sumOrNull(...), 'Nullable(Int32)')</c> so an empty group's NULL passes through.</item>
     /// <item>Non-nullable target (<c>long</c>, <c>int</c>, …): coalesce the NULL to 0 first, then cast
-    /// if the width differs. This preserves <see cref="System.Linq.Enumerable.Sum"/>'s "0 for empty"
+    /// if the width differs. This preserves <see cref="System.Linq.Enumerable.Sum(IEnumerable{long})"/>'s "0 for empty"
     /// contract without ever asking ClickHouse to <c>CAST(NULL, 'Int64')</c>.</item>
     /// </list>
     /// </summary>

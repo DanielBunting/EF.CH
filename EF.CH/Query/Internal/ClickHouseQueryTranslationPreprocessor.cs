@@ -477,7 +477,7 @@ internal class ClickHouseMethodRewritingVisitor : ExpressionVisitor
 
     /// <summary>
     /// Rewrites <c>g.SumUInt64(selector)</c> into <c>(ulong)g.Sum(selector)</c>.
-    /// The standard <see cref="Enumerable.Sum{TSource}"/> path with an outer Convert is the
+    /// The standard <see cref="Enumerable.Sum{TSource}(IEnumerable{TSource}, Func{TSource, long})"/> path with an outer Convert is the
     /// simplest route — at SQL time it emits <c>toUInt64(sumOrNull(selector) ?? 0)</c>
     /// which materialises correctly to <see cref="ulong"/>. The sentinel-based path
     /// (which would emit bare <c>sum(...)</c>) hits an EF Core auto-coercion bug for
@@ -899,7 +899,7 @@ internal class ClickHouseMethodRewritingVisitor : ExpressionVisitor
     /// Rewrites <c>g.GroupArrayIf(selector, predicate)</c> and the maxSize overload
     /// into a Max-surrogate aggregate carrying the right -If sentinel. The maxSize
     /// form uses ClickHouse's parametric syntax <c>groupArrayIf(N)(col, predicate)</c>,
-    /// rendered via <see cref="ClickHouseMergeSentinelExpression.MergeParameter"/>.
+    /// rendered via <see cref="EF.CH.Query.Internal.Expressions.ClickHouseMergeSentinelExpression.MergeParameter"/>.
     /// </summary>
     private static Expression? RewriteGroupArrayIf(MethodCallExpression call, string sqlFunctionName)
     {

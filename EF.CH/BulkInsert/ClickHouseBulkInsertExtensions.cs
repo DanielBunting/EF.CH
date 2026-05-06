@@ -123,7 +123,7 @@ public static class ClickHouseBulkInsertExtensions
     /// Issues <c>INSERT INTO target SELECT …</c> from the given source
     /// <see cref="IQueryable{TEntity}"/>. Stays server-side — no rows flow
     /// through the client. Use for AMT→AMT chaining where
-    /// <see cref="ClickHouseAggregates.CountMergeState{TSource}"/> and friends
+    /// <see cref="ClickHouseAggregates.CountMergeState{TKey, TElement}"/> and friends
     /// re-state merged values for the downstream target.
     /// </summary>
     public static Task<int> InsertFromQueryAsync<TEntity>(

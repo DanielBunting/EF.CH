@@ -373,7 +373,7 @@ public static class ClickHouseDatabaseExtensions
     /// annotation, the refreshable form is emitted; otherwise the standard form.
     /// The view's target table (when one is configured) must already exist —
     /// normally via <c>EnsureCreatedAsync</c>.
-
+    /// </summary>
     /// <typeparam name="TEntity">The materialised view entity type.</typeparam>
     /// <param name="database">The database facade.</param>
     /// <param name="configure">Optional action to configure the create call

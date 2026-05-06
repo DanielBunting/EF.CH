@@ -443,9 +443,8 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// </remarks>
     /// <typeparam name="TEntity">The entity type.</typeparam>
     /// <param name="builder">The entity type builder.</param>
-    /// <param name="signColumnExpression">Expression selecting the sign column (Int8/sbyte with +1 or -1).</param>
     /// <param name="orderByExpression">Expression selecting the ORDER BY columns.</param>
-    /// <returns>The entity type builder for chaining.</returns>
+    /// <returns>The entity type builder for chaining; chain <c>.WithSign(...)</c> to specify the Int8 sign column.</returns>
     /// <example>
     /// <code>
     /// entity.UseCollapsingMergeTree(x => new { x.UserId, x.EventTime })
@@ -512,12 +511,9 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// The version column should be an incrementing value (typically UInt8, UInt16, UInt32, UInt64).
     /// </remarks>
     /// <typeparam name="TEntity">The entity type.</typeparam>
-    /// <typeparam name="TVersion">The version column type.</typeparam>
     /// <param name="builder">The entity type builder.</param>
-    /// <param name="signColumnExpression">Expression selecting the sign column (Int8/sbyte with +1 or -1).</param>
-    /// <param name="versionColumnExpression">Expression selecting the version column.</param>
     /// <param name="orderByExpression">Expression selecting the ORDER BY columns.</param>
-    /// <returns>The entity type builder for chaining.</returns>
+    /// <returns>The entity type builder for chaining; chain <c>.WithSign(...)</c> and <c>.WithVersion(...)</c> to specify the sign and version columns.</returns>
     /// <example>
     /// <code>
     /// entity.UseVersionedCollapsingMergeTree(x => new { x.UserId, x.EventTime })
@@ -1683,7 +1679,7 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// <summary>
     /// Non-generic <see cref="HasEngineSettings{TEntity}(EntityTypeBuilder{TEntity}, IDictionary{string, string})"/>
     /// used by the annotation code generator when round-tripping a scaffolded model
-    /// — <see cref="MethodCallCodeFragment"/> resolves overloads on the non-generic
+    /// — <see cref="Microsoft.EntityFrameworkCore.Design.MethodCallCodeFragment"/> resolves overloads on the non-generic
     /// builder type.
     /// </summary>
     public static EntityTypeBuilder HasEngineSettings(
@@ -1707,11 +1703,10 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// <remarks>
     /// Used by the scaffolding code generator when reverse-engineering tables whose PRIMARY KEY
     /// differs from ORDER BY. For typed model configuration, prefer
-    /// <see cref="EF.CH.Extensions.Engines.MergeTreeFamilyBuilder{TBuilder, TEntity}.WithPrimaryKey{TProperty}(System.Linq.Expressions.Expression{System.Func{TEntity, TProperty}})"/>
+    /// <see cref="EF.CH.Extensions.Engines.MergeTreeFamilyBuilder{TBuilder, TEntity}.WithPrimaryKey(System.Linq.Expressions.Expression{System.Func{TEntity, object}})"/>
     /// chained off <c>UseMergeTree</c> / <c>UseReplacingMergeTree</c> / etc., which validates the
     /// prefix rule at config time.
     /// </remarks>
-    /// <typeparam name="TEntity">The entity type.</typeparam>
     /// <param name="builder">The entity type builder.</param>
     /// <param name="columns">The PRIMARY KEY columns, in order.</param>
     /// <returns>The entity type builder for chaining.</returns>
@@ -2059,14 +2054,14 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// <remarks>
     /// <para>
     /// This method configures the entity as keyless and marks it as a parameterized view result type.
-    /// The entity can then be queried using <see cref="ClickHouseParameterizedViewExtensions.FromParameterizedView{TResult}"/>.
+    /// The entity can then be queried using <see cref="ClickHouseParameterizedViewExtensions.FromParameterizedView{TResult}(DbContext, string, object)"/>.
     /// </para>
     /// <para>
     /// Parameterized views in ClickHouse use the syntax <c>{name:Type}</c> in the view definition
     /// and are queried with <c>SELECT * FROM view_name(param=value, ...)</c>.
     /// </para>
     /// <para>
-    /// Note: This method does not create the view itself. Use <see cref="ClickHouseMigrationBuilderExtensions.CreateParameterizedView"/>
+    /// Note: This method does not create the view itself. Use <see cref="ClickHouseMigrationBuilderExtensions.CreateParameterizedView(Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder, string, string, IEnumerable{System.ValueTuple{string, string}}, string)"/>
     /// in a migration or raw SQL to create the view.
     /// </para>
     /// </remarks>

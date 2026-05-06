@@ -223,7 +223,7 @@ public sealed class MaterializedViewConfig<TTarget>
     /// <summary>
     /// Emits <c>POPULATE</c> — backfill existing source data on creation.
     /// Mutually exclusive with <see cref="RefreshEvery(TimeSpan)"/> /
-    /// <see cref="RefreshAfter"/>.
+    /// <see cref="RefreshAfter(TimeSpan)"/>.
     /// </summary>
     public MaterializedViewConfig<TTarget> Populate()
     {
