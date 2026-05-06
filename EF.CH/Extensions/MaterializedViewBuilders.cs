@@ -79,7 +79,7 @@ public sealed class MaterializedViewBuilder<TTarget, T1>
     /// Specifies the LINQ query that defines the materialized view body.
     /// </summary>
     public MaterializedViewConfig<TTarget> DefinedAs(
-        Expression<Func<IQueryable<T1>, IQueryable<TTarget>>> query)
+        Expression<Func<IClickHouseMvSource<T1>, IQueryable<TTarget>>> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         _spec.Query = query;
@@ -128,7 +128,7 @@ public sealed class MaterializedViewBuilder<TTarget, T1, T2>
     }
 
     public MaterializedViewConfig<TTarget> DefinedAs(
-        Expression<Func<IQueryable<T1>, IQueryable<T2>, IQueryable<TTarget>>> query)
+        Expression<Func<IClickHouseMvSource<T1>, IClickHouseMvSource<T2>, IQueryable<TTarget>>> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         _spec.Query = query;
@@ -151,7 +151,7 @@ public sealed class MaterializedViewBuilder<TTarget, T1, T2, T3>
     }
 
     public MaterializedViewConfig<TTarget> DefinedAs(
-        Expression<Func<IQueryable<T1>, IQueryable<T2>, IQueryable<T3>, IQueryable<TTarget>>> query)
+        Expression<Func<IClickHouseMvSource<T1>, IClickHouseMvSource<T2>, IClickHouseMvSource<T3>, IQueryable<TTarget>>> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         _spec.Query = query;
@@ -174,7 +174,7 @@ public sealed class MaterializedViewBuilder<TTarget, T1, T2, T3, T4>
     }
 
     public MaterializedViewConfig<TTarget> DefinedAs(
-        Expression<Func<IQueryable<T1>, IQueryable<T2>, IQueryable<T3>, IQueryable<T4>, IQueryable<TTarget>>> query)
+        Expression<Func<IClickHouseMvSource<T1>, IClickHouseMvSource<T2>, IClickHouseMvSource<T3>, IClickHouseMvSource<T4>, IQueryable<TTarget>>> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         _spec.Query = query;
@@ -192,7 +192,7 @@ public sealed class MaterializedViewBuilder<TTarget, T1, T2, T3, T4, T5>
     // Terminal — no further Join. Five sources is the supported ceiling; past
     // five, callers can still use closure-captured DbSets inside the lambda.
     public MaterializedViewConfig<TTarget> DefinedAs(
-        Expression<Func<IQueryable<T1>, IQueryable<T2>, IQueryable<T3>, IQueryable<T4>, IQueryable<T5>, IQueryable<TTarget>>> query)
+        Expression<Func<IClickHouseMvSource<T1>, IClickHouseMvSource<T2>, IClickHouseMvSource<T3>, IClickHouseMvSource<T4>, IClickHouseMvSource<T5>, IQueryable<TTarget>>> query)
     {
         ArgumentNullException.ThrowIfNull(query);
         _spec.Query = query;

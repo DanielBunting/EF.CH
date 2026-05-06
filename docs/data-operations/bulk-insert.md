@@ -100,11 +100,16 @@ JSONEachRow can be useful for entities with complex types (arrays, maps, nested 
 Enable ClickHouse's `async_insert` for write-heavy workloads. Inserts are buffered on the server and flushed in batches, reducing write amplification at the cost of slightly delayed durability.
 
 ```csharp
+// Fire-and-forget: returns once the server acknowledges receipt, before the buffer is flushed.
 var result = await context.BulkInsertAsync(events, options => options
-    .WithAsyncInsert(wait: true));
+    .WithAsyncInsert());
+
+// Block until the server flushes the buffer to storage.
+var result = await context.BulkInsertAsync(events, options => options
+    .WaitForCompletion());
 ```
 
-When `wait` is `false`, the call returns immediately after the server acknowledges receipt. When `true`, it waits for the data to be flushed to storage.
+`WithAsyncInsert()` enables `async_insert` only; `WaitForCompletion()` additionally sets `wait_for_async_insert`, so the call returns after the data is durable.
 
 ## Parallel Insertion
 
@@ -159,7 +164,7 @@ All options return `this` for fluent chaining:
 var result = await context.BulkInsertAsync(events, options => options
     .WithBatchSize(50_000)
     .WithFormat(ClickHouseBulkInsertFormat.JsonEachRow)
-    .WithAsyncInsert(wait: true)
+    .WaitForCompletion()
     .WithParallelism(2)
     .WithMaxInsertThreads(4)
     .WithTimeout(TimeSpan.FromMinutes(10))

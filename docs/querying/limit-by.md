@@ -15,7 +15,7 @@ Return at most N rows per group. Use `OrderBy` or `OrderByDescending` before `Li
 ```csharp
 var topEvents = await context.Events
     .OrderByDescending(e => e.Score)
-    .LimitBy(5, e => e.Category)
+    .LimitBy(e => e.Category, 5)
     .ToListAsync();
 ```
 
@@ -32,12 +32,12 @@ This returns the 5 highest-scored events in each category.
 
 ## Paginated LIMIT BY
 
-Skip rows before taking the limit within each group. The first parameter is the offset (rows to skip), the second is the limit (rows to take).
+Skip rows before taking the limit within each group. The second parameter is the limit (rows to take per group); the third is the offset (rows to skip).
 
 ```csharp
 var page2 = await context.Events
     .OrderByDescending(e => e.CreatedAt)
-    .LimitBy(5, 5, e => e.UserId)
+    .LimitBy(e => e.UserId, 5, 5)
     .ToListAsync();
 ```
 
@@ -59,7 +59,7 @@ Group by multiple columns using an anonymous type:
 ```csharp
 var results = await context.Events
     .OrderByDescending(e => e.Score)
-    .LimitBy(3, e => new { e.Category, e.Region })
+    .LimitBy(e => new { e.Category, e.Region }, 3)
     .ToListAsync();
 ```
 
@@ -82,7 +82,7 @@ This returns the top 3 events for each unique (Category, Region) pair.
 var results = await context.Events
     .Where(e => e.IsActive)
     .OrderByDescending(e => e.Score)
-    .LimitBy(3, e => e.Category)
+    .LimitBy(e => e.Category, 3)
     .Take(100)
     .ToListAsync();
 ```

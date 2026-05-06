@@ -1,6 +1,6 @@
 # Common Table Expressions
 
-`AsCte` wraps a LINQ query as a Common Table Expression (CTE), generating a `WITH ... AS (...) SELECT ...` clause in the output SQL. CTEs allow naming a subquery and referencing it in the outer query, improving readability for complex analytical queries.
+`AsSingleCte` wraps a LINQ query as a Common Table Expression (CTE), generating a `WITH ... AS (...) SELECT ...` clause in the output SQL. CTEs allow naming a subquery and referencing it in the outer query, improving readability for complex analytical queries.
 
 All extension methods live in the `EF.CH.Extensions` namespace.
 
@@ -18,7 +18,7 @@ var topProducts = context.Orders
         ProductId = g.Key,
         Total = g.Sum(o => o.Amount)
     })
-    .AsCte("top_products");
+    .AsSingleCte("top_products");
 
 var results = await topProducts
     .Where(tp => tp.Total > 1000)
@@ -42,7 +42,7 @@ ORDER BY t."Total" DESC
 
 ## Composing with Other Queries
 
-A CTE can be filtered, sorted, and projected like any other queryable. Apply additional LINQ operators after `AsCte`:
+A CTE can be filtered, sorted, and projected like any other queryable. Apply additional LINQ operators after `AsSingleCte`:
 
 ```csharp
 var activeSummary = context.Users
@@ -54,7 +54,7 @@ var activeSummary = context.Users
         Count = g.Count(),
         AvgSalary = g.Average(u => u.Salary)
     })
-    .AsCte("dept_summary");
+    .AsSingleCte("dept_summary");
 
 var largeDepts = await activeSummary
     .Where(d => d.Count > 10)
@@ -76,7 +76,7 @@ var cte = context.Events
         Category = g.Key,
         Total = g.Sum(e => e.Amount)
     })
-    .AsCte("category_totals");
+    .AsSingleCte("category_totals");
 
 var results = await cte
     .Where(c => c.Total > 500)

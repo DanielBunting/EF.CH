@@ -156,42 +156,61 @@ Specify fallback values returned when a key is not found.
 
 ## Query API
 
-Query dictionaries using the `dict.Get`, `dict.GetOrDefault`, and `dict.ContainsKey` extension methods inside LINQ expressions.
+Expose a `ClickHouseDictionary<TDictionary, TKey>` accessor on your DbContext, then call its `Get`, `GetOrDefault`, and `ContainsKey` methods inside a LINQ projection. Calls translate to ClickHouse `dictGet`, `dictGetOrDefault`, and `dictHas`. The accessor relies on the `AsDictionary<>()` configuration shown earlier in this page.
+
+```csharp
+public class MyContext : DbContext
+{
+    public ClickHouseDictionary<CountryLookup, int> CountryLookup => new(this);
+    public DbSet<Order> Orders => Set<Order>();
+}
+```
 
 ```csharp
 // dictGet
-var name = context.Set<CountryLookup>()
-    .Select(d => d.Get<string>(key, x => x.Name))
-    .FirstOrDefault();
+var rows = await context.Orders
+    .Select(o => new
+    {
+        o.Id,
+        CountryName = context.CountryLookup.Get(o.CountryId, c => c.Name)
+    })
+    .ToListAsync();
 ```
 
 ```sql
 -- Generated SQL
-SELECT dictGet('CountryLookup', 'Name', key)
+SELECT o."Id", dictGet('CountryLookup', 'Name', o."CountryId")
+FROM "Orders" AS o
 ```
 
 ```csharp
 // dictGetOrDefault
-var name = context.Set<CountryLookup>()
-    .Select(d => d.GetOrDefault<string>(key, x => x.Name, "N/A"))
-    .FirstOrDefault();
+var rows = await context.Orders
+    .Select(o => new
+    {
+        o.Id,
+        CountryName = context.CountryLookup.GetOrDefault(o.CountryId, c => c.Name, "N/A")
+    })
+    .ToListAsync();
 ```
 
 ```sql
 -- Generated SQL
-SELECT dictGetOrDefault('CountryLookup', 'Name', key, 'N/A')
+SELECT o."Id", dictGetOrDefault('CountryLookup', 'Name', o."CountryId", 'N/A')
+FROM "Orders" AS o
 ```
 
 ```csharp
 // dictHas
-var exists = context.Set<CountryLookup>()
-    .Select(d => d.ContainsKey(key))
-    .FirstOrDefault();
+var hasCountry = await context.Orders
+    .Select(o => context.CountryLookup.ContainsKey(o.CountryId))
+    .ToListAsync();
 ```
 
 ```sql
 -- Generated SQL
-SELECT dictHas('CountryLookup', key)
+SELECT dictHas('CountryLookup', o."CountryId")
+FROM "Orders" AS o
 ```
 
 ## Runtime Management
