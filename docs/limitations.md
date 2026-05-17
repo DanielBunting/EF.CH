@@ -108,11 +108,20 @@ ClickHouse's `ALTER TABLE` supports adding columns, dropping columns, modifying 
 
 - Changing the ORDER BY or ENGINE of an existing table
 - Adding or removing partitioning from an existing table
-- Down-migrations / rollbacks
 
 > **Note on column type changes**: `MODIFY COLUMN` accepts any type, but ClickHouse rejects incompatible conversions at apply time (e.g. `String → UInt8`). The provider does not pre-validate type compatibility — the matrix of allowed casts is too large to mirror — so review type-change migrations carefully before applying them to production. Consider adding the new column, copying with a transform, dropping the old, and renaming if you need a non-trivial conversion.
 
 **Workaround:** For schema changes that ClickHouse does not support via `ALTER TABLE`, create a new table with the desired schema and use `INSERT ... SELECT` to migrate data.
+
+### Down-Migrations / Rollbacks: Unsafe by Default
+
+ClickHouse has no multi-statement transactions, so a partial `Up()` failure cannot be automatically undone — the schema is left in whatever half-applied state the failure produced.
+
+To prevent users from depending on a rollback path that the database can't safely guarantee, EF.CH's migration scaffolder injects `throw new ClickHouseDownMigrationNotSupportedException(...)` into every generated `Down()` body. The recommended pattern is **forward-only migrations**: create a new migration that emits the reverse DDL as its `Up()`.
+
+The SQL generator itself *is* capable of emitting reverse DDL (`DROP TABLE`, `ALTER TABLE DROP COLUMN`, `RENAME TABLE`, etc.) — those operations exist server-side. So a user who deliberately hand-writes a `Down()` body (or edits the scaffolded throw out) can produce a working rollback for the **schema-mechanics** half of the problem. They cannot produce a rollback for the **transactional-atomicity** half: if the `Down()` itself fails partway through, the same partial-state problem applies in reverse. This trade-off is the user's to accept.
+
+**Workaround:** For deliberate rollbacks in production, treat them as a new forward migration (recommended), or hand-write the `Down()` and accept that any partial failure leaves the schema in an indeterminate state.
 
 ## ClickHouse Version-Specific Limitations
 
@@ -175,6 +184,24 @@ EF.CH translates standard LINQ aggregates differently from other EF Core provide
 | `Max()` | `MAX(col)` | `maxOrNull(col)` |
 
 The `OrNull` variants return `NULL` for empty result sets instead of zero or throwing, which is safer for analytical queries.
+
+### `Count()` Overflows Past 2.1 Billion Rows
+
+`Queryable.Count()` returns `int` per .NET's signature; the provider emits `toInt32(count())` to match. ClickHouse's `count()` natively returns `UInt64`, and for any table with more than `int.MaxValue` (≈ 2.1B) rows the narrowing cast wraps silently — the result will be a meaningless negative or small number, not the actual count.
+
+**This bites real workloads.** Analytics is the primary use case for ClickHouse; multi-billion-row tables are routine. The cast does not throw on overflow.
+
+**Workaround:** Use `LongCountAsync` / `LongCount` (return type `long`) for any table that could exceed 2.1B rows. The provider emits `toInt64(count())` for these, which always fits.
+
+```csharp
+// At risk of silent overflow on big tables:
+var rowCount = await ctx.Events.CountAsync();
+
+// Safe at any size:
+var rowCount = await ctx.Events.LongCountAsync();
+```
+
+If your call site uses `.Count()` only to check non-emptiness, prefer `.Any()` — it short-circuits server-side and never overflows.
 
 ### Set Operations Require Explicit Type
 

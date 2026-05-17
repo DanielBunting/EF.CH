@@ -71,6 +71,55 @@ public class AlterTableOnClusterTests
             && c.Contains("primary_cluster", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void DropIndex_OnClusteredEntity_EmitsOnCluster()
+    {
+        using var ctx = CreateContext();
+        var generator = ctx.GetService<IMigrationsSqlGenerator>();
+
+        var op = new DropIndexOperation
+        {
+            Name = "idx_value",
+            Table = "events",
+        };
+        op.AddAnnotation(ClickHouseAnnotationNames.EntityClusterName, "primary_cluster");
+
+        var sql = generator.Generate([op]).Single().CommandText;
+
+        Assert.Contains("ALTER TABLE", sql);
+        Assert.Contains("DROP INDEX IF EXISTS", sql);
+        Assert.Contains("ON CLUSTER", sql);
+        Assert.Contains("primary_cluster", sql);
+        // ON CLUSTER must precede the DROP INDEX clause, otherwise ClickHouse
+        // rejects the statement.
+        var clusterIdx = sql.IndexOf("ON CLUSTER", StringComparison.Ordinal);
+        var dropIdx = sql.IndexOf("DROP INDEX", StringComparison.Ordinal);
+        Assert.True(clusterIdx < dropIdx,
+            $"ON CLUSTER must appear before DROP INDEX. SQL was:\n{sql}");
+    }
+
+    [Fact]
+    public void DropIndex_OnUnclusteredEntity_DoesNotEmitOnCluster()
+    {
+        // Negative control: with no cluster annotation the clause must be absent.
+        // GetOnClusterClause returns string.Empty in this case; this test pins
+        // that the DROP INDEX path doesn't accidentally synthesise a clause from
+        // somewhere else.
+        using var ctx = CreateContext();
+        var generator = ctx.GetService<IMigrationsSqlGenerator>();
+
+        var op = new DropIndexOperation
+        {
+            Name = "idx_value",
+            Table = "events",
+        };
+
+        var sql = generator.Generate([op]).Single().CommandText;
+
+        Assert.Contains("DROP INDEX IF EXISTS", sql);
+        Assert.DoesNotContain("ON CLUSTER", sql);
+    }
+
     private static OnClusterCtx CreateContext() =>
         new(new DbContextOptionsBuilder<OnClusterCtx>()
             .UseClickHouse("Host=localhost;Database=test")

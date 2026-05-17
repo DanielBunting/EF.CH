@@ -506,6 +506,7 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
         return base.VisitSqlFunction(sqlFunctionExpression);
     }
 
+
     /// <summary>
     /// Generates SQL for an ordering expression, including WITH FILL if configured.
     /// </summary>

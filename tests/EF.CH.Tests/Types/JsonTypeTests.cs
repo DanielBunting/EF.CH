@@ -290,6 +290,9 @@ public class JsonTypeTests
     [Fact]
     public void JsonValueConverter_SerializesPocoToJson()
     {
+        // Keys are emitted verbatim from the C# property names so that the JSON
+        // subcolumn paths emitted by ClickHouseJsonMemberTranslator
+        // (e.g. `Metadata.CustomerName`) resolve against the stored document.
         var converter = new ClickHouseJsonValueConverter<OrderMetadata>();
         var poco = new OrderMetadata
         {
@@ -300,8 +303,8 @@ public class JsonTypeTests
 
         var json = (string)converter.ConvertToProvider(poco)!;
 
-        Assert.Contains("\"customer_name\"", json); // Snake case
-        Assert.Contains("\"customer_email\"", json);
+        Assert.Contains("\"CustomerName\"", json);
+        Assert.Contains("\"CustomerEmail\"", json);
         Assert.Contains("\"John Doe\"", json);
     }
 
@@ -309,7 +312,7 @@ public class JsonTypeTests
     public void JsonValueConverter_DeserializesJsonToPoco()
     {
         var converter = new ClickHouseJsonValueConverter<OrderMetadata>();
-        var json = """{"customer_name":"Jane Doe","customer_email":"jane@example.com","tags":["premium"]}""";
+        var json = """{"CustomerName":"Jane Doe","CustomerEmail":"jane@example.com","Tags":["premium"]}""";
 
         var poco = (OrderMetadata)converter.ConvertFromProvider(json)!;
 

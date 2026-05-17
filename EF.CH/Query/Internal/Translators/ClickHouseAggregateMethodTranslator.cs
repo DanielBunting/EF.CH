@@ -97,34 +97,90 @@ public class ClickHouseAggregateMethodCallTranslator
             return null;
         }
 
-        // For integer types, convert to Float64 first to avoid integer division
-        var convertedArgument = argument;
-        if (argument.Type == typeof(int) || argument.Type == typeof(long) ||
-            argument.Type == typeof(short) || argument.Type == typeof(byte))
-        {
-            convertedArgument = _sqlExpressionFactory.Convert(argument, typeof(double));
-        }
+        // No CLR-side type coercion before the aggregate: ClickHouse's avgOrNull(numeric)
+        // returns Nullable(Float64) regardless of the input numeric type, so an "integer
+        // division" cast is unnecessary — and *actively harmful* on nullable integer columns
+        // because EF Core's ColumnExpression reports the underlying CLR type
+        // (e.g. typeof(int)) with nullability tracked on IsNullable, so naive
+        // `argument.Type == typeof(int)` checks match nullable columns and emit
+        // `CAST(col, 'Float64')` which ClickHouse 25.6 rejects with code 349 on NULL rows.
 
         // Check if this column has a defaultForNull default
         var defaultForNullCondition = TryCreateSentinelExclusionCondition(argument);
-        if (defaultForNullCondition != null)
-        {
-            // Use avgOrNullIf(value, condition) to exclude defaultForNull values
-            return _sqlExpressionFactory.Function(
+        var avgCall = defaultForNullCondition != null
+            ? _sqlExpressionFactory.Function(
                 "avgOrNullIf",
-                [convertedArgument, defaultForNullCondition],
+                [argument, defaultForNullCondition],
                 nullable: true,
                 argumentsPropagateNullability: [false, false],
+                returnType)
+            : _sqlExpressionFactory.Function(
+                "avgOrNull",
+                [argument],
+                nullable: true,
+                argumentsPropagateNullability: [false],
                 returnType);
+
+        // ClickHouse's avgOrNull always returns Nullable(Float64) — even for Decimal inputs.
+        // EF Core's typed Average overloads expect the .NET return type to match
+        // (decimal?, float?, etc.), so a wire-level Float64 → decimal/Single cast fails
+        // during materialisation with InvalidCastException. Wrap the call in a SQL-side
+        // CAST back to the requested type so the driver hands EF the matching CLR type.
+        var underlyingReturnType = Nullable.GetUnderlyingType(returnType) ?? returnType;
+        if (underlyingReturnType == typeof(decimal) || underlyingReturnType == typeof(float))
+        {
+            var resultMapping = ResolveAverageResultMapping(argument, underlyingReturnType);
+            if (resultMapping is not null)
+            {
+                return _sqlExpressionFactory.Convert(avgCall, returnType, resultMapping);
+            }
         }
 
-        // Use avgOrNull for null-safe behavior (returns NULL for empty set)
-        return _sqlExpressionFactory.Function(
-            "avgOrNull",
-            [convertedArgument],
-            nullable: true,
-            argumentsPropagateNullability: [false],
-            returnType);
+        return avgCall;
+    }
+
+    /// <summary>
+    /// Picks the type mapping the average's <c>CAST(avgOrNull(…), …)</c> coercion should
+    /// target. For decimal inputs we preserve the source column's precision/scale; for
+    /// float we just use <c>Nullable(Float32)</c>.
+    /// </summary>
+    private RelationalTypeMapping? ResolveAverageResultMapping(SqlExpression argument, Type underlyingReturnType)
+    {
+        if (underlyingReturnType == typeof(decimal))
+        {
+            // Prefer the source column's Decimal store type so the result precision matches
+            // the user's column declaration. Fall through to the type mapping source's
+            // default Decimal mapping if the source isn't a Decimal (rare — Average over a
+            // non-decimal selector projected back to decimal).
+            if (argument.TypeMapping is { StoreType: string sourceStoreType }
+                && sourceStoreType.Contains("Decimal", StringComparison.OrdinalIgnoreCase))
+            {
+                var inner = sourceStoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase)
+                    ? sourceStoreType.Substring("Nullable(".Length, sourceStoreType.Length - "Nullable(".Length - 1)
+                    : sourceStoreType;
+                var nullableStore = $"Nullable({inner})";
+                return argument.TypeMapping.WithStoreTypeAndSize(nullableStore, argument.TypeMapping.Size);
+            }
+            var decimalMapping = _typeMappingSource.FindMapping(typeof(decimal?));
+            return decimalMapping?.StoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase) == true
+                ? decimalMapping
+                : decimalMapping?.WithStoreTypeAndSize($"Nullable({decimalMapping.StoreType})", decimalMapping.Size);
+        }
+
+        if (underlyingReturnType == typeof(float))
+        {
+            var floatMapping = _typeMappingSource.FindMapping(typeof(float?))
+                                ?? _typeMappingSource.FindMapping(typeof(float));
+            if (floatMapping is null)
+            {
+                return null;
+            }
+            return floatMapping.StoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase)
+                ? floatMapping
+                : floatMapping.WithStoreTypeAndSize($"Nullable({floatMapping.StoreType})", floatMapping.Size);
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -804,7 +860,10 @@ public class ClickHouseAggregateMethodCallTranslator
         }
 
         // ClickHouse sumIf / sumOrNullIf returns Nullable(Int64); reshape to the .NET return type
-        // without falling into the CAST(NULL, 'Int64') trap on empty groups.
+        // without falling into the CAST(NULL, 'Int64') trap on empty groups. Pass selectorArg
+        // so AdaptSumOrNullToReturnType can read the source column's Decimal(P, S) when
+        // narrowing to decimal? — without it, SumIf<…, decimal> would silently fall back to
+        // the default decimal mapping and lose the column's actual scale.
         var clickHouseReturnType = typeof(long?);
         var sumExpr = _sqlExpressionFactory.Function(
             functionName,
@@ -813,7 +872,7 @@ public class ClickHouseAggregateMethodCallTranslator
             argumentsPropagateNullability: [false, false],
             clickHouseReturnType);
 
-        return AdaptSumOrNullToReturnType(sumExpr, returnType);
+        return AdaptSumOrNullToReturnType(sumExpr, returnType, argument: selectorArg);
     }
 
     /// <summary>
@@ -846,6 +905,21 @@ public class ClickHouseAggregateMethodCallTranslator
         {
             // Narrower nullable target (e.g. int?, short?, decimal?). Cast to Nullable(<width>)
             // so an empty group's NULL is preserved through the cast.
+            //
+            // For decimal we MUST preserve the source column's P/S: a hardcoded
+            // Nullable(Decimal128(9)) cast would lose precision when the source scale > 9,
+            // and the function-call form `Function("CAST", …, 'Nullable(Decimal128(9))')`
+            // doesn't attach the cast target's TypeMapping to the result — so EF Core's
+            // shaper falls back to the default decimal mapping (Decimal(18, 4)) and
+            // materialises with only 4 fractional digits regardless of the SQL CAST.
+            // Use Convert(…) with an explicit mapping so the StoreType (and scale) flows
+            // downstream to the shaper.
+            var castMapping = ResolveSumCastMapping(argument, underlying, nullableTarget: true);
+            if (castMapping is not null)
+            {
+                return _sqlExpressionFactory.Convert(sumExpr, returnType, castMapping);
+            }
+
             var chType = ClickHouseCastTypeNameFor(underlying) ?? "Int64";
             return _sqlExpressionFactory.Function(
                 "CAST",
@@ -855,9 +929,12 @@ public class ClickHouseAggregateMethodCallTranslator
                 returnType);
         }
 
-        // Narrower non-nullable target (e.g. int, short). Coalesce NULL → 0 first, then narrow.
-        // This preserves Enumerable.Sum's "0 for empty" contract without ever asking ClickHouse
-        // to CAST(NULL, '<non-nullable>') — which CH 25.6 rejects with code 349.
+        // Narrower non-nullable target (e.g. int, short, decimal). Coalesce NULL → 0 first,
+        // then narrow. This preserves Enumerable.Sum's "0 for empty" contract without ever
+        // asking ClickHouse to CAST(NULL, '<non-nullable>') — which CH 25.6 rejects with
+        // code 349. EF Core 10's Sum translator normalises the nullable-selector overload
+        // (`Sum(IQueryable<decimal?>)`) to the non-nullable result type, so this branch is
+        // hit for `decimal?` selectors too — apply the same source-scale preservation here.
         var zero = _sqlExpressionFactory.Constant(0L, _typeMappingSource.FindMapping(typeof(long)));
         var coalesced = _sqlExpressionFactory.Function(
             "ifNull",
@@ -865,7 +942,10 @@ public class ClickHouseAggregateMethodCallTranslator
             nullable: false,
             argumentsPropagateNullability: [false, false],
             typeof(long));
-        return _sqlExpressionFactory.Convert(coalesced, returnType);
+        var nonNullableCastMapping = ResolveSumCastMapping(argument, underlying, nullableTarget: false);
+        return nonNullableCastMapping is not null
+            ? _sqlExpressionFactory.Convert(coalesced, returnType, nonNullableCastMapping)
+            : _sqlExpressionFactory.Convert(coalesced, returnType);
     }
 
     private static string? ClickHouseCastTypeNameFor(Type clrType) => clrType.Name switch
@@ -880,9 +960,58 @@ public class ClickHouseAggregateMethodCallTranslator
         "Byte" => "UInt8",
         "Single" => "Float32",
         "Double" => "Float64",
+        // Decimal intentionally omitted — handled in ResolveSumCastMapping so the
+        // source column's scale flows through. The legacy fallback below uses
+        // Decimal128(9) which truncates anything past 9 fractional digits.
         "Decimal" => "Decimal128(9)",
         _ => null,
     };
+
+    /// <summary>
+    /// For sum result narrowing/widening casts, returns the TypeMapping the
+    /// <c>Convert(sumOrNull(...), ...)</c> should target. The mapping flows downstream
+    /// so EF Core's shaper materialises with the correct scale.
+    /// </summary>
+    /// <remarks>
+    /// Returns non-null only for <see cref="decimal"/> at the moment — that's the case
+    /// where source-column precision/scale must be preserved instead of using a default.
+    /// Other numeric targets keep using the existing function-call CAST shape (their
+    /// store-type strings have no scale to misrepresent).
+    /// </remarks>
+    private RelationalTypeMapping? ResolveSumCastMapping(SqlExpression? argument, Type underlyingReturnType, bool nullableTarget)
+    {
+        if (underlyingReturnType != typeof(decimal))
+        {
+            return null;
+        }
+
+        // Resolve the inner Decimal store type — prefer the source column's exact P/S so
+        // the round-trip doesn't lose precision. Falls back to the default decimal mapping
+        // when the selector isn't a column-backed Decimal (e.g. Sum(r => r.Qty * r.Price)).
+        string decimalInner;
+        RelationalTypeMapping? baseMapping;
+        if (argument?.TypeMapping is { StoreType: string sourceStoreType }
+            && sourceStoreType.Contains("Decimal", StringComparison.OrdinalIgnoreCase))
+        {
+            decimalInner = sourceStoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase)
+                ? sourceStoreType.Substring("Nullable(".Length, sourceStoreType.Length - "Nullable(".Length - 1)
+                : sourceStoreType;
+            baseMapping = argument.TypeMapping;
+        }
+        else
+        {
+            var fallback = _typeMappingSource.FindMapping(typeof(decimal));
+            if (fallback is null)
+            {
+                return null;
+            }
+            decimalInner = fallback.StoreType;
+            baseMapping = fallback;
+        }
+
+        var targetStore = nullableTarget ? $"Nullable({decimalInner})" : decimalInner;
+        return baseMapping.WithStoreTypeAndSize(targetStore, baseMapping.Size);
+    }
 
     /// <summary>
     /// Upgrades an If combinator function name to its OrNullIf variant for aggregates that have one.

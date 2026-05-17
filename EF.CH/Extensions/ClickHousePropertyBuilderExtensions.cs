@@ -789,6 +789,7 @@ public static class ClickHousePropertyBuilderExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(expression);
 
         propertyBuilder.HasAnnotation(ClickHouseAnnotationNames.DefaultExpression, expression);
+        propertyBuilder.ValueGeneratedOnAdd();
         return propertyBuilder;
     }
 
@@ -806,6 +807,7 @@ public static class ClickHousePropertyBuilderExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(expression);
 
         propertyBuilder.HasAnnotation(ClickHouseAnnotationNames.DefaultExpression, expression);
+        propertyBuilder.ValueGeneratedOnAdd();
         return propertyBuilder;
     }
 

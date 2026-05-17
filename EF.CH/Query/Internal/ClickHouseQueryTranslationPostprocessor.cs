@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Query.SqlExpressions;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace EF.CH.Query.Internal;
 
@@ -19,6 +20,7 @@ public class ClickHouseQueryTranslationPostprocessor : RelationalQueryTranslatio
 {
     private readonly RelationalQueryCompilationContext _queryCompilationContext;
     private readonly IExternalConfigResolver _externalConfigResolver;
+    private readonly ClickHouseSqlExpressionFactory _sqlExpressionFactory;
 
     public ClickHouseQueryTranslationPostprocessor(
         QueryTranslationPostprocessorDependencies dependencies,
@@ -29,6 +31,7 @@ public class ClickHouseQueryTranslationPostprocessor : RelationalQueryTranslatio
     {
         _queryCompilationContext = queryCompilationContext;
         _externalConfigResolver = externalConfigResolver;
+        _sqlExpressionFactory = (ClickHouseSqlExpressionFactory)relationalDependencies.SqlExpressionFactory;
     }
 
     public override Expression Process(Expression query)
@@ -53,6 +56,12 @@ public class ClickHouseQueryTranslationPostprocessor : RelationalQueryTranslatio
 
             // Get ClickHouse options set during translation phase
             var options = _queryCompilationContext.QueryCompilationContextOptions();
+
+            // Wrap scalar correlated-subquery aggregates in ifNull(...) so that empty
+            // inner sets surface as 0 / default(T) rather than NULL — ClickHouse 25.6's
+            // experimental_correlated_subqueries=1 produces NULL for empty correlations,
+            // which crashes EF's row reader for non-nullable Count/Sum/LongCount projections.
+            query = new ClickHouseScalarSubqueryNullCoalesceVisitor(_sqlExpressionFactory).Visit(query);
 
             // Apply dictionary table function rewrites FIRST
             query = new ClickHouseDictionaryTableFunctionVisitor(
@@ -620,6 +629,101 @@ internal class ClickHouseCteExtractionVisitor : ExpressionVisitor
         // We create a visitor that replaces only the target table
         var replacer = new TableReplacerVisitor(selectExpression.Tables[tableIndex], replacement);
         return (SelectExpression)replacer.Visit(selectExpression);
+    }
+}
+
+/// <summary>
+/// Wraps every scalar subquery whose inner projection is an aggregate (count, sum,
+/// avg, min, max, ...) in <c>ifNull(scalar_subquery, default)</c> when the outer CLR
+/// type is non-nullable. ClickHouse 25.6's correlated-subquery rewrite emits NULL for
+/// empty inner sets even when the aggregate would normally return 0, which crashes
+/// EF's row reader on properties like <c>int OrderCount</c>. Wrapping at the outer
+/// position preserves the user's projection type without ever asking the row reader to
+/// materialise NULL into a non-nullable struct.
+/// </summary>
+internal class ClickHouseScalarSubqueryNullCoalesceVisitor : ExpressionVisitor
+{
+    private readonly ClickHouseSqlExpressionFactory _sqlExpressionFactory;
+
+    // Only aggregates whose mathematical default-on-empty is 0 (count / sum / cardinality).
+    // Average / min / max are undefined on empty input — wrapping them in ifNull(...,0) would
+    // silently change the contract (Avg of {} should remain NULL, not become 0).
+    private static readonly HashSet<string> AggregateFunctionNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "count", "countIf", "countDistinct",
+        "sum", "sumOrNull", "sumIf", "sumOrNullIf",
+        "uniq", "uniqExact", "uniqCombined",
+        // toInt*/toUInt* are how EF wraps the count() result for the user's int/long
+        // projection — recursing into them lets ContainsAggregate detect a wrapped count.
+        "toInt32", "toInt64", "toUInt32", "toUInt64",
+    };
+
+    public ClickHouseScalarSubqueryNullCoalesceVisitor(ClickHouseSqlExpressionFactory sqlExpressionFactory)
+    {
+        _sqlExpressionFactory = sqlExpressionFactory;
+    }
+
+    protected override Expression VisitExtension(Expression node)
+    {
+        // ShapedQueryExpression doesn't support VisitChildren; recurse manually.
+        if (node is ShapedQueryExpression shapedQuery)
+        {
+            var newQueryExpression = Visit(shapedQuery.QueryExpression);
+            var newShaperExpression = Visit(shapedQuery.ShaperExpression);
+            return newQueryExpression != shapedQuery.QueryExpression || newShaperExpression != shapedQuery.ShaperExpression
+                ? shapedQuery.Update(newQueryExpression, newShaperExpression)
+                : shapedQuery;
+        }
+
+        // EnumerableExpression.VisitChildren throws in EF Core 10+
+        if (node is EnumerableExpression)
+        {
+            return node;
+        }
+
+        var visited = base.VisitExtension(node);
+
+        if (visited is ScalarSubqueryExpression scalar
+            && Nullable.GetUnderlyingType(scalar.Type) is null
+            && scalar.Type.IsValueType
+            && IsAggregateProjection(scalar.Subquery))
+        {
+            var defaultValue = Activator.CreateInstance(scalar.Type)!;
+            var typeMapping = scalar.TypeMapping ?? _sqlExpressionFactory.TypeMappingSource.FindMapping(scalar.Type);
+            var defaultConst = _sqlExpressionFactory.Constant(defaultValue, typeMapping);
+
+            return _sqlExpressionFactory.Function(
+                "ifNull",
+                new SqlExpression[] { scalar, defaultConst },
+                nullable: false,
+                argumentsPropagateNullability: new[] { false, false },
+                scalar.Type,
+                typeMapping);
+        }
+
+        return visited;
+    }
+
+    private static bool IsAggregateProjection(SelectExpression select)
+    {
+        if (select.Projection.Count != 1)
+        {
+            return false;
+        }
+
+        return ContainsAggregate(select.Projection[0].Expression);
+    }
+
+    private static bool ContainsAggregate(SqlExpression expression)
+    {
+        return expression switch
+        {
+            SqlFunctionExpression fn => AggregateFunctionNames.Contains(fn.Name)
+                || (fn.Arguments is { Count: > 0 } args && args.Any(a => ContainsAggregate(a))),
+            SqlUnaryExpression unary => ContainsAggregate(unary.Operand),
+            SqlBinaryExpression binary => ContainsAggregate(binary.Left) || ContainsAggregate(binary.Right),
+            _ => false,
+        };
     }
 }
 

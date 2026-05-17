@@ -240,15 +240,19 @@ public class ComputedColumnTests
     }
 
     [Fact]
-    public void HasDefaultExpression_DoesNotSetValueGenerated()
+    public void HasDefaultExpression_SetsValueGeneratedOnAdd()
     {
         using var context = CreateContext<FluentComputedContext>();
 
         var entityType = context.Model.FindEntityType(typeof(FluentComputedEntity))!;
         var property = entityType.FindProperty(nameof(FluentComputedEntity.CreatedAt))!;
 
-        // DEFAULT columns can be explicitly set, so shouldn't have ValueGenerated
-        Assert.Equal(ValueGenerated.Never, property.ValueGenerated);
+        // HasDefaultExpression sets ValueGenerated.OnAdd so that, when the
+        // property is at its CLR default at SaveChanges time, EF Core omits
+        // the column from the INSERT and ClickHouse's DEFAULT expression
+        // fires. Users can still supply an explicit value to override —
+        // OnAdd only skips the CLR-default case.
+        Assert.Equal(ValueGenerated.OnAdd, property.ValueGenerated);
     }
 
     #endregion

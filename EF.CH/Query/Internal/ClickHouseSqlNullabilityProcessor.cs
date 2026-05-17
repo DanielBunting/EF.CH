@@ -217,6 +217,256 @@ public class ClickHouseSqlNullabilityProcessor : SqlNullabilityProcessor
     }
 
     /// <summary>
+    /// Visits unary expressions and rewrites unsafe <c>Convert(nullable_operand, non_nullable_target)</c>
+    /// shapes so the cast target is <c>Nullable(target)</c>. ClickHouse 25.6 rejects
+    /// <c>CAST(NULL, 'Float64')</c> with <c>CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN</c>
+    /// (code 349); the Nullable wrap is the safe form.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// EF Core's <c>RelationalQueryableMethodTranslatingExpressionVisitor.TranslateAverage</c>
+    /// (and a few other framework paths) inject <c>Convert(column, widerType)</c> into the
+    /// expression tree before any provider-specific translator runs — e.g. for
+    /// <c>Average(r =&gt; r.NullableShort)</c> EF wraps the column in <c>Convert(NullableShort, Int32)</c>
+    /// to widen short → int, then the average runs over Int32. The Convert renders as
+    /// <c>CAST(col, 'Int32')</c> in SQL, which CH rejects on any NULL row. This catches all
+    /// of those framework-injected casts and rewrites them to <c>CAST(col, 'Nullable(Int32)')</c>.
+    /// </para>
+    /// <para>
+    /// Implicit guard: if the Convert target is already a Nullable store type (or a Nullable&lt;T&gt;
+    /// CLR type), we don't touch it. Same for non-nullable operands — the unsafe shape requires
+    /// both a nullable source and a non-nullable target.
+    /// </para>
+    /// </remarks>
+    protected override SqlExpression VisitSqlUnary(
+        SqlUnaryExpression sqlUnaryExpression,
+        bool allowOptimizedExpansion,
+        out bool nullable)
+    {
+        var visited = base.VisitSqlUnary(sqlUnaryExpression, allowOptimizedExpansion, out nullable);
+
+        if (visited is SqlUnaryExpression { OperatorType: ExpressionType.Convert } convert
+            && convert.TypeMapping is { StoreType: { Length: > 0 } targetStoreType } targetMapping
+            && !targetStoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase)
+            && Nullable.GetUnderlyingType(convert.Type) is null
+            && IsNullableOperand(convert.Operand))
+        {
+            var nullableMapping = targetMapping.WithStoreTypeAndSize(
+                $"Nullable({targetStoreType})",
+                targetMapping.Size);
+            nullable = true;
+            return new SqlUnaryExpression(
+                ExpressionType.Convert,
+                convert.Operand,
+                convert.Type,
+                nullableMapping);
+        }
+
+        return visited;
+    }
+
+    private static bool IsNullableOperand(SqlExpression operand)
+    {
+        if (operand is ColumnExpression { IsNullable: true })
+        {
+            return true;
+        }
+        if (operand.TypeMapping?.StoreType is { Length: > 0 } storeType
+            && storeType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (Nullable.GetUnderlyingType(operand.Type) is not null)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Visits an IN expression. For parameterised collection IN (<c>x IN @ids</c>) we
+    /// rewrite to <c>has(@ids, x)</c> so an empty array doesn't drop the parameter slot
+    /// from the cached SQL. EF Core's base optimisation rewrites empty-collection IN to
+    /// a bare <c>1=0</c> short-circuit, which means the cached plan has no <c>{ids:Array}</c>
+    /// placeholder — when the next call (sharing the same compiled query) executes with a
+    /// non-empty array, ClickHouse rejects with <c>UNKNOWN_QUERY_PARAMETER</c> because
+    /// the SQL references a substitution that was never registered.
+    /// </summary>
+    /// <remarks>
+    /// ClickHouse's <c>has(array, element)</c> evaluates <c>has([], x) = false</c> safely,
+    /// so the empty case still returns zero rows. Constant-collection IN
+    /// (<c>x IN (1, 2, 3)</c>) and subquery IN go through the base implementation
+    /// unchanged.
+    /// </remarks>
+    protected override SqlExpression VisitIn(
+        InExpression inExpression,
+        bool allowOptimizedExpansion,
+        out bool nullable)
+    {
+        ArgumentNullException.ThrowIfNull(inExpression);
+
+        if (inExpression.ValuesParameter is { } valuesParameter)
+        {
+            var elementType = GetCollectionElementType(valuesParameter.Type);
+            if (elementType is not null && NeedsInlineArrayExpansion(elementType))
+            {
+                return InlineExpandArrayParameter(
+                    inExpression, valuesParameter, elementType, out nullable);
+            }
+
+            var item = Visit(inExpression.Item, allowOptimizedExpansion: false, out var itemNullable);
+
+            // has(array, item) — ClickHouse evaluates this against the bound parameter
+            // verbatim, so an empty array returns false for every row without short-
+            // circuiting away the parameter substitution. NOT IN is represented in
+            // EF Core 10 by wrapping the whole expression in a Not, so we don't have
+            // a negation flag to handle here.
+            nullable = itemNullable;
+            return _sqlExpressionFactory.Function(
+                "has",
+                new SqlExpression[] { valuesParameter, item },
+                nullable: itemNullable,
+                argumentsPropagateNullability: new[] { false, true },
+                typeof(bool));
+        }
+
+        return base.VisitIn(inExpression, allowOptimizedExpansion, out nullable);
+    }
+
+    /// <summary>
+    /// Rewrites <c>x IN @arr</c> into <c>has([literal0, literal1, …], x)</c> for element
+    /// types that <c>ClickHouse.Driver</c> can't bind correctly as an <c>Array(T)</c>
+    /// parameter. The array is emitted as a <see cref="SqlConstantExpression"/> whose
+    /// type mapping is our <see cref="EF.CH.Storage.Internal.TypeMappings.ClickHouseArrayTypeMapping"/>,
+    /// so per-element formatting goes through the element type mapping's
+    /// <c>GenerateSqlLiteral</c> — which produces the correct CH-native literal
+    /// (<c>toDateTime64('…', 3)</c>, <c>NULL</c>-aware nullables, etc.).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Two driver-side gaps motivate this:
+    /// </para>
+    /// <list type="bullet">
+    ///   <item><c>DateTime[]</c> / <c>DateTimeOffset[]</c>: the driver formats each
+    ///     element with 7-digit fractional precision (.NET default
+    ///     <c>"yyyy-MM-dd HH:mm:ss.fffffff"</c>) and CH's
+    ///     <c>Array(DateTime64(3))</c> parser rejects anything past 3 digits with
+    ///     <c>CANNOT_READ_ARRAY_FROM_TEXT</c>.</item>
+    ///   <item><c>Nullable&lt;T&gt;[]</c>: the driver marshals the .NET runtime
+    ///     <c>Nullable&lt;T&gt;</c> struct verbatim — producing
+    ///     <c>Array(Tuple(HasValue Bool, Value T))</c> — and CH then can't find
+    ///     a common type between that and the <c>Nullable(T)</c> column it's
+    ///     compared against.</item>
+    /// </list>
+    /// <para>
+    /// <c>ParametersCacheDecorator.GetAndDisableCaching()</c> reads the values and
+    /// disables compiled-query caching for this query. That's an acceptable cost —
+    /// IN clauses over these element types are rare, and the alternative is wrong
+    /// results / hard server errors.
+    /// </para>
+    /// </remarks>
+    private SqlExpression InlineExpandArrayParameter(
+        InExpression inExpression,
+        SqlParameterExpression valuesParameter,
+        Type elementType,
+        out bool nullable)
+    {
+        var item = Visit(inExpression.Item, allowOptimizedExpansion: false, out var itemNullable);
+
+        var parameters = ParametersDecorator.GetAndDisableCaching();
+        parameters.TryGetValue(valuesParameter.Name, out var arrayValue);
+
+        // Empty array → false. Match the semantics of `has([], x) = false` without
+        // emitting any literal at all.
+        if (arrayValue is null
+            || (arrayValue is System.Collections.ICollection collection && collection.Count == 0))
+        {
+            nullable = false;
+            return _sqlExpressionFactory.Constant(false);
+        }
+
+        var arrayMapping = _typeMappingSource.FindMapping(valuesParameter.Type);
+        if (arrayMapping is null)
+        {
+            // No type mapping resolved — fall back to the parameter-based path. It
+            // will likely still throw at execute time, but at least the shape is
+            // identical to what users would get without our inline expansion.
+            nullable = itemNullable;
+            return _sqlExpressionFactory.Function(
+                "has",
+                new SqlExpression[] { valuesParameter, item },
+                nullable: itemNullable,
+                argumentsPropagateNullability: new[] { false, true },
+                typeof(bool));
+        }
+
+        var arrayConstant = _sqlExpressionFactory.Constant(arrayValue, arrayMapping);
+
+        // Wrap the array constant with an explicit Convert so the SQL becomes
+        // `CAST([…], 'Array(DateTime64(3))')` rather than a bare `['…', '…']`
+        // literal. ClickHouse infers untyped array literals as `Array(String)`
+        // from quoted DateTime literals, which then can't be compared against
+        // the column's `DateTime64(3)` element type (`NO_COMMON_TYPE`).
+        var castedArray = _sqlExpressionFactory.Convert(
+            arrayConstant,
+            valuesParameter.Type,
+            arrayMapping);
+
+        nullable = itemNullable;
+        return _sqlExpressionFactory.Function(
+            "has",
+            new SqlExpression[] { castedArray, item },
+            nullable: itemNullable,
+            argumentsPropagateNullability: new[] { false, true },
+            typeof(bool));
+    }
+
+    private static Type? GetCollectionElementType(Type collectionType)
+    {
+        if (collectionType.IsArray)
+        {
+            return collectionType.GetElementType();
+        }
+        if (collectionType.IsGenericType)
+        {
+            var def = collectionType.GetGenericTypeDefinition();
+            if (def == typeof(List<>)
+                || def == typeof(IList<>)
+                || def == typeof(ICollection<>)
+                || def == typeof(IEnumerable<>)
+                || def == typeof(IReadOnlyList<>)
+                || def == typeof(IReadOnlyCollection<>))
+            {
+                return collectionType.GetGenericArguments()[0];
+            }
+        }
+        return null;
+    }
+
+    private static bool NeedsInlineArrayExpansion(Type elementType)
+    {
+        // Nullable<T> elements: the driver marshals the struct layout instead of
+        // ClickHouse Nullable(T). Inline-expand so the type mapping's
+        // GenerateSqlLiteral emits per-element NULL / value.
+        if (Nullable.GetUnderlyingType(elementType) is not null)
+        {
+            return true;
+        }
+        // DateTime / DateTimeOffset: driver formats with 7-digit fractional precision,
+        // which CH's Array(DateTime64(3)) parser rejects. Inline literals go through
+        // ClickHouseDateTimeTypeMapping.GenerateSqlLiteral which uses 3-digit precision.
+        //
+        // DateOnly / TimeOnly: driver emits date literals without quotes
+        // (`[2026-01-02,2026-01-04]`) which CH's Array(Date) parser rejects with
+        // CANNOT_PARSE_INPUT_ASSERTION_FAILED (expects `['2026-01-02','2026-01-04']`).
+        // Inline literals via the type mapping use the right quoted form.
+        return elementType == typeof(DateTime)
+            || elementType == typeof(DateTimeOffset)
+            || elementType == typeof(DateOnly)
+            || elementType == typeof(TimeOnly);
+    }
+
+    /// <summary>
     /// Attempts to rewrite a null comparison to a defaultForNull comparison for columns with defaultForNull defaults.
     /// </summary>
     private bool TryRewriteDefaultForNullComparison(

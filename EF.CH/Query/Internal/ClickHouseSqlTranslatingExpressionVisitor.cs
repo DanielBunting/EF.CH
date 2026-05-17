@@ -517,6 +517,30 @@ public class ClickHouseSqlTranslatingExpressionVisitor : RelationalSqlTranslatin
         var method = methodCallExpression.Method;
         var declaringType = method.DeclaringType;
 
+        // EF Core 10's base RelationalSqlTranslatingExpressionVisitor does NOT dispatch
+        // Math.Min / Math.Max to method-call translator providers — it returns
+        // NotTranslatedExpressionType, which the framework silently falls back to
+        // client-side evaluation for in projection contexts (SELECT) and HARD-FAILS in
+        // predicate contexts (WHERE) with "could not be translated". ClickHouse has
+        // perfectly good least()/greatest() functions, so route these through our
+        // SqlExpressionFactory before the base visitor sees them.
+        if (declaringType == typeof(Math)
+            && methodCallExpression.Arguments.Count == 2
+            && (method.Name == nameof(Math.Min) || method.Name == nameof(Math.Max)))
+        {
+            if (Visit(methodCallExpression.Arguments[0]) is SqlExpression left
+                && Visit(methodCallExpression.Arguments[1]) is SqlExpression right)
+            {
+                var function = method.Name == nameof(Math.Min) ? "least" : "greatest";
+                return _sqlExpressionFactory.Function(
+                    function,
+                    new[] { left, right },
+                    nullable: true,
+                    argumentsPropagateNullability: new[] { true, true },
+                    method.ReturnType);
+            }
+        }
+
         // Check if this is a ClickHouseDictionary<T,K> method
         if (declaringType != null &&
             declaringType.IsGenericType &&
@@ -595,13 +619,10 @@ public class ClickHouseSqlTranslatingExpressionVisitor : RelationalSqlTranslatin
                 "Ensure all expressions are server-evaluable.");
         }
 
-        if (_options.PreWhereExpression != null)
-        {
-            throw new InvalidOperationException(
-                "PreWhere can only be called once per query. Combine conditions in a single PreWhere call.");
-        }
-
-        _options.PreWhereExpression = innerSql;
+        // Multiple PreWhere() calls AND-combine, mirroring how chained Where() composes.
+        _options.PreWhereExpression = _options.PreWhereExpression is null
+            ? innerSql
+            : _sqlExpressionFactory.AndAlso(_options.PreWhereExpression, innerSql);
 
         return _sqlExpressionFactory.Constant(true, _typeMappingSource.FindMapping(typeof(bool)));
     }

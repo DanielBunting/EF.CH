@@ -29,10 +29,28 @@ public sealed class HttpJsonEachRowFixture : IAsyncLifetime
         "{\"id\":2,\"name\":\"bravo\",\"score\":20.25}\n" +
         "{\"id\":3,\"name\":\"charlie\",\"score\":30.0}\n";
 
+    /// <summary>CSV payload served at <c>/data.csv</c>. Same three rows as <see cref="JsonEachRowPayload"/>.</summary>
+    public string CsvPayload { get; } =
+        "1,alpha,10.5\n" +
+        "2,bravo,20.25\n" +
+        "3,charlie,30.0\n";
+
+    /// <summary>TSV payload served at <c>/data.tsv</c>. Same three rows.</summary>
+    public string TsvPayload { get; } =
+        "1\talpha\t10.5\n" +
+        "2\tbravo\t20.25\n" +
+        "3\tcharlie\t30.0\n";
+
     public string ClickHouseConnectionString => _clickhouse!.GetConnectionString();
 
-    /// <summary>URL the ClickHouse container should use to reach nginx.</summary>
+    /// <summary>URL the ClickHouse container should use to reach nginx for the JSON payload.</summary>
     public string InternalUrl => $"http://{NginxHostAlias}:{NginxInternalPort}/data.jsonl";
+
+    /// <summary>URL the ClickHouse container should use to reach nginx for the CSV payload.</summary>
+    public string InternalCsvUrl => $"http://{NginxHostAlias}:{NginxInternalPort}/data.csv";
+
+    /// <summary>URL the ClickHouse container should use to reach nginx for the TSV payload.</summary>
+    public string InternalTsvUrl => $"http://{NginxHostAlias}:{NginxInternalPort}/data.tsv";
 
     public async Task InitializeAsync()
     {
@@ -51,6 +69,12 @@ public sealed class HttpJsonEachRowFixture : IAsyncLifetime
             .WithResourceMapping(
                 Encoding.UTF8.GetBytes(JsonEachRowPayload),
                 "/usr/share/nginx/html/data.jsonl")
+            .WithResourceMapping(
+                Encoding.UTF8.GetBytes(CsvPayload),
+                "/usr/share/nginx/html/data.csv")
+            .WithResourceMapping(
+                Encoding.UTF8.GetBytes(TsvPayload),
+                "/usr/share/nginx/html/data.tsv")
             .WithWaitStrategy(Wait.ForUnixContainer()
                 .UntilHttpRequestIsSucceeded(r => r.ForPort((ushort)NginxInternalPort).ForPath("/")))
             .Build();

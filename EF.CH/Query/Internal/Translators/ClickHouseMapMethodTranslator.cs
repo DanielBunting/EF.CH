@@ -1,4 +1,5 @@
 using System.Reflection;
+using EF.CH.Storage.Internal.TypeMappings;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Query;
@@ -67,6 +68,22 @@ public class ClickHouseMapMethodTranslator : IMethodCallTranslator
                 nullable: true,
                 argumentsPropagateNullability: new[] { true, true },
                 typeof(bool));
+        }
+
+        // dictionary[key] → arrayElement(map, key). The CLR indexer surfaces as a
+        // call to get_Item, the auto-generated getter for the indexer property.
+        // Returns the value-type's default (0 / "") for missing keys, matching
+        // ClickHouse's map subscript semantics.
+        if (method.Name == "get_Item" && arguments.Count == 1
+            && instance.TypeMapping is ClickHouseMapTypeMapping mapMapping)
+        {
+            return _sqlExpressionFactory.Function(
+                "arrayElement",
+                new[] { instance, arguments[0] },
+                nullable: true,
+                argumentsPropagateNullability: new[] { true, true },
+                method.ReturnType,
+                mapMapping.ValueMapping);
         }
 
         // TryGetValue is not directly translatable - would need special handling

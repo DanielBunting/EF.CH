@@ -58,7 +58,7 @@ EF.CH supports the following migration operations:
 
 | Feature | Reason |
 |---------|--------|
-| **Down migrations** | ClickHouse lacks transactions; partial rollbacks are unsafe. EF.CH generates forward-only migrations that throw `ClickHouseDownMigrationNotSupportedException` in their `Down` method. |
+| **Down migrations (scaffolded)** | The scaffolder injects `throw new ClickHouseDownMigrationNotSupportedException(...)` into every generated `Down()`. ClickHouse lacks multi-statement transactions, so a partial `Down()` failure leaves the schema indeterminate. The recommended pattern is forward-only — create a new migration that reverses the schema as its `Up()`. See [`split-migrations.md`](split-migrations.md) for the rationale and [`limitations.md`](../limitations.md#down-migrations--rollbacks-unsafe-by-default) for the SQL-generator-vs-policy split (hand-written `Down()` bodies *can* emit valid reverse DDL, but accept the same partial-failure risk). |
 | **Foreign keys** | ClickHouse does not support foreign key constraints. |
 | **Unique constraints** | ClickHouse does not enforce uniqueness at the constraint level. |
 | **Computed columns via ALTER** | ClickHouse does not support adding computed columns with ALTER TABLE. These must be defined at CREATE TABLE time. |

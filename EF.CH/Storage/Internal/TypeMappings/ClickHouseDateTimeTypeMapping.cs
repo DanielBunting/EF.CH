@@ -122,13 +122,92 @@ public class ClickHouseDateTimeTypeMapping : RelationalTypeMapping
 }
 
 /// <summary>
+/// Type mapping for ClickHouse's 32-bit <c>DateTime</c> type (no sub-second precision).
+/// Range 1970-01-01 → 2106-02-07, 4-byte storage, seconds precision.
+/// </summary>
+/// <remarks>
+/// Distinct from <see cref="ClickHouseDateTimeTypeMapping"/> which emits
+/// <c>DateTime64(precision)</c> — that's the 64-bit, wider-range, sub-second variant.
+/// Users who write <c>HasColumnType("DateTime")</c> get this mapping so their declared
+/// store type round-trips verbatim instead of silently upsizing to <c>DateTime64(3)</c>.
+/// </remarks>
+public class ClickHouseDateTimeSecondsTypeMapping : RelationalTypeMapping
+{
+    /// <summary>
+    /// Optional timezone applied at the column level (e.g. <c>DateTime('UTC')</c>).
+    /// </summary>
+    public string? TimeZone { get; }
+
+    public ClickHouseDateTimeSecondsTypeMapping(string? timeZone = null)
+        : base(new RelationalTypeMappingParameters(
+            new CoreTypeMappingParameters(typeof(DateTime)),
+            BuildStoreType(timeZone),
+            StoreTypePostfix.None,
+            System.Data.DbType.DateTime,
+            unicode: false,
+            size: null,
+            fixedLength: false))
+    {
+        TimeZone = timeZone;
+    }
+
+    protected ClickHouseDateTimeSecondsTypeMapping(
+        RelationalTypeMappingParameters parameters,
+        string? timeZone)
+        : base(parameters)
+    {
+        TimeZone = timeZone;
+    }
+
+    private static string BuildStoreType(string? timeZone)
+        => timeZone is null ? "DateTime" : $"DateTime('{timeZone}')";
+
+    protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters)
+        => new ClickHouseDateTimeSecondsTypeMapping(parameters, TimeZone);
+
+    /// <summary>
+    /// 32-bit DateTime has no fractional seconds — emit literal as
+    /// <c>'yyyy-MM-dd HH:mm:ss'</c> so it parses as the column type without
+    /// being misinterpreted as a string.
+    /// </summary>
+    protected override string GenerateNonNullSqlLiteral(object value)
+    {
+        var dateTime = (DateTime)value;
+        return $"'{dateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)}'";
+    }
+}
+
+/// <summary>
+/// Value converter bridging .NET <see cref="DateOnly"/> to the driver's wire
+/// <see cref="DateTime"/> for Date / Date32 columns.
+/// </summary>
+/// <remarks>
+/// ClickHouse.Driver returns <see cref="DateTime"/> from <c>GetFieldValue&lt;DateTime&gt;</c>
+/// for both Date and Date32 columns and refuses to cast that into
+/// <see cref="DateOnly"/> when EF Core's reader requests the column as the property's
+/// CLR type. Setting the converter at the type-mapping level forces EF Core to call
+/// <c>GetFieldValue&lt;DateTime&gt;</c> (the provider type) and run this converter to
+/// produce the <see cref="DateOnly"/> the entity exposes.
+/// </remarks>
+internal sealed class ClickHouseDateOnlyConverter : ValueConverter<DateOnly, DateTime>
+{
+    public ClickHouseDateOnlyConverter()
+        : base(
+            d => d.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified),
+            dt => DateOnly.FromDateTime(dt))
+    {
+    }
+}
+
+/// <summary>
 /// Type mapping for ClickHouse Date type (date only, no time component).
+/// Supports dates from 1970-01-01 to 2149-06-06; out-of-range CLR values are clamped by ClickHouse on insert.
 /// </summary>
 public class ClickHouseDateTypeMapping : RelationalTypeMapping
 {
     public ClickHouseDateTypeMapping()
         : base(new RelationalTypeMappingParameters(
-            new CoreTypeMappingParameters(typeof(DateOnly)),
+            new CoreTypeMappingParameters(typeof(DateOnly), new ClickHouseDateOnlyConverter()),
             "Date",
             StoreTypePostfix.None,
             System.Data.DbType.Date))
@@ -145,7 +224,14 @@ public class ClickHouseDateTypeMapping : RelationalTypeMapping
 
     protected override string GenerateNonNullSqlLiteral(object value)
     {
-        var date = (DateOnly)value;
+        // Value may be either DateOnly (literal path) or DateTime (post-converter path).
+        var date = value switch
+        {
+            DateOnly d => d,
+            DateTime dt => DateOnly.FromDateTime(dt),
+            _ => throw new InvalidCastException(
+                $"Cannot generate Date literal from value of type {value.GetType()}.")
+        };
         return $"'{date:yyyy-MM-dd}'";
     }
 }
@@ -158,7 +244,7 @@ public class ClickHouseDate32TypeMapping : RelationalTypeMapping
 {
     public ClickHouseDate32TypeMapping()
         : base(new RelationalTypeMappingParameters(
-            new CoreTypeMappingParameters(typeof(DateOnly)),
+            new CoreTypeMappingParameters(typeof(DateOnly), new ClickHouseDateOnlyConverter()),
             "Date32",
             StoreTypePostfix.None,
             System.Data.DbType.Date))
@@ -175,7 +261,13 @@ public class ClickHouseDate32TypeMapping : RelationalTypeMapping
 
     protected override string GenerateNonNullSqlLiteral(object value)
     {
-        var date = (DateOnly)value;
+        var date = value switch
+        {
+            DateOnly d => d,
+            DateTime dt => DateOnly.FromDateTime(dt),
+            _ => throw new InvalidCastException(
+                $"Cannot generate Date32 literal from value of type {value.GetType()}.")
+        };
         return $"'{date:yyyy-MM-dd}'";
     }
 }

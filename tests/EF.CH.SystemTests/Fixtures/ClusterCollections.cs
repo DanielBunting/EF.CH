@@ -55,3 +55,9 @@ public sealed class TwoEndpointCollection : ICollectionFixture<TwoEndpointClickH
 {
     public const string Name = "TwoEndpoint";
 }
+
+[CollectionDefinition(Name)]
+public sealed class MinioCollection : ICollectionFixture<MinioFixture>
+{
+    public const string Name = "Minio";
+}

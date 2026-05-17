@@ -91,16 +91,17 @@ public class ClickHouseModificationCommandBatch : ModificationCommandBatch
 
     public override bool TryAddCommand(IReadOnlyModificationCommand modificationCommand)
     {
-        // Support INSERT and DELETE operations
         switch (modificationCommand.EntityState)
         {
             case EntityState.Added:
-            case EntityState.Deleted:
                 _commands.Add(modificationCommand);
                 return true;
 
             case EntityState.Modified:
                 throw ClickHouseUnsupportedOperationException.Update(modificationCommand.TableName);
+
+            case EntityState.Deleted:
+                throw ClickHouseUnsupportedOperationException.Delete(modificationCommand.TableName);
 
             default:
                 // Unchanged or Detached - shouldn't happen in modification batch

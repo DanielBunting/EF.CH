@@ -305,6 +305,14 @@ public class ClickHouseNestedTypeMapping : RelationalTypeMapping
             return false;
         }
 
+        // Nullable<T> is a struct with HasValue / Value properties — those would
+        // trick GetMappableProperties into emitting a Nested(HasValue Bool, Value T)
+        // shape, which is wrong: Nullable<T>[] should map to Array(Nullable(T)).
+        if (Nullable.GetUnderlyingType(elementType) is not null)
+        {
+            return false;
+        }
+
         // Must not be a collection itself
         if (typeof(IEnumerable).IsAssignableFrom(elementType) && elementType != typeof(string))
         {

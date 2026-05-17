@@ -13,6 +13,8 @@ public class ClickHouseUnsupportedOperationException : NotSupportedException
     {
         /// <summary>Row-level UPDATE operations.</summary>
         Update,
+        /// <summary>Row-level DELETE operations via SaveChanges.</summary>
+        Delete,
         /// <summary>ACID transactions.</summary>
         Transaction,
         /// <summary>Foreign key constraints.</summary>
@@ -79,6 +81,23 @@ public class ClickHouseUnsupportedOperationException : NotSupportedException
             OperationCategory.Update,
             tableName: tableName,
             workaround: "Use ReplacingMergeTree engine with delete-and-reinsert pattern, or use INSERT to add new versions.");
+
+    /// <summary>
+    /// Creates an exception for row-level DELETE operations via SaveChanges.
+    /// ClickHouse implements DELETE via asynchronous ALTER TABLE … DELETE mutations
+    /// or lightweight deletes, neither of which composes cleanly with the change-tracker's
+    /// "save then resume" model. ExecuteDelete is the explicit, supported path.
+    /// </summary>
+    public static ClickHouseUnsupportedOperationException Delete(string tableName) =>
+        new(
+            $"ClickHouse does not support efficient row-level DELETE through SaveChanges. " +
+            $"Delete routes through ALTER TABLE … DELETE (an async mutation) or lightweight " +
+            $"delete, both of which decouple visibility from the SaveChanges return. " +
+            $"Use ExecuteDelete (or ExecuteDeleteAsync) on the queryable to make the contract " +
+            $"explicit. Table: '{tableName}'.",
+            OperationCategory.Delete,
+            tableName: tableName,
+            workaround: "Use ExecuteDeleteAsync on the queryable, or model the table as ReplacingMergeTree with a tombstone column.");
 
     /// <summary>
     /// Creates an exception for transaction operations.

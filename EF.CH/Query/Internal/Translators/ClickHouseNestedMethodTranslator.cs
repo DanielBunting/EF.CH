@@ -89,15 +89,18 @@ public class ClickHouseNestedMethodTranslator : IMethodCallTranslator
                 typeof(bool));
         }
 
-        // Enumerable.Count(nested) → length("Column.FirstField")
+        // Enumerable.Count(nested) → toInt32(length("Column.FirstField"))
+        // ClickHouse length() returns UInt64; wrap to match the .NET int return type.
         if (method.IsGenericMethod &&
             method.GetGenericMethodDefinition() == EnumerableCountWithoutPredicateMethod)
         {
-            return _sqlExpressionFactory.Function(
-                "length",
-                new[] { firstFieldColumn },
-                nullable: true,
-                argumentsPropagateNullability: new[] { true },
+            return _sqlExpressionFactory.WrapWithClrCast(
+                _sqlExpressionFactory.Function(
+                    "length",
+                    new[] { firstFieldColumn },
+                    nullable: true,
+                    argumentsPropagateNullability: new[] { true },
+                    typeof(ulong)),
                 typeof(int));
         }
 
@@ -180,17 +183,19 @@ public class ClickHouseNestedMemberTranslator : IMemberTranslator
             return null;
         }
 
-        // List<T>.Count → length("Column.FirstField")
+        // List<T>.Count → toInt32(length("Column.FirstField"))
         if (member.Name == "Count" && nestedMapping.FieldMappings.Count > 0)
         {
             var firstFieldColumn = GetFirstFieldColumn(instance, nestedMapping);
             if (firstFieldColumn is not null)
             {
-                return _sqlExpressionFactory.Function(
-                    "length",
-                    new[] { firstFieldColumn },
-                    nullable: true,
-                    argumentsPropagateNullability: new[] { true },
+                return _sqlExpressionFactory.WrapWithClrCast(
+                    _sqlExpressionFactory.Function(
+                        "length",
+                        new[] { firstFieldColumn },
+                        nullable: true,
+                        argumentsPropagateNullability: new[] { true },
+                        typeof(ulong)),
                     typeof(int));
             }
         }

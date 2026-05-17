@@ -237,7 +237,10 @@ public class ClickHouseStringMethodTranslator : IMethodCallTranslator
                     typeof(bool)));
         }
 
-        // IsNullOrWhiteSpace: argument IS NULL OR empty(trim(argument))
+        // IsNullOrWhiteSpace: argument IS NULL OR empty(replaceRegexpAll(argument, '\\s', ''))
+        // ClickHouse trim() only strips ASCII space; .NET's IsNullOrWhiteSpace covers
+        // tab, CR, LF, form feed, and the wider Unicode whitespace set. Use re2's \s
+        // (which matches [ \t\n\r\f\v]) for the broader semantics.
         if (method == IsNullOrWhiteSpaceMethod)
         {
             var argument = arguments[0];
@@ -248,10 +251,15 @@ public class ClickHouseStringMethodTranslator : IMethodCallTranslator
                     new SqlExpression[]
                     {
                         _sqlExpressionFactory.Function(
-                            "trim",
-                            new[] { argument },
+                            "replaceRegexpAll",
+                            new SqlExpression[]
+                            {
+                                argument,
+                                _sqlExpressionFactory.Constant("\\s"),
+                                _sqlExpressionFactory.Constant("")
+                            },
                             nullable: true,
-                            argumentsPropagateNullability: new[] { true },
+                            argumentsPropagateNullability: new[] { true, false, false },
                             typeof(string))
                     },
                     nullable: false,

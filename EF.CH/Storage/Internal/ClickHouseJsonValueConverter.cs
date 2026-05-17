@@ -13,7 +13,10 @@ namespace EF.CH.Storage.Internal;
 /// The POCO is serialized to JSON on write and deserialized on read.
 /// </para>
 /// <para>
-/// Uses snake_case naming by default for ClickHouse compatibility.
+/// Keys are written verbatim from the C# property names so that ClickHouse JSON
+/// subcolumn paths (e.g. <c>Metadata.CustomerName</c>) emitted by
+/// <c>ClickHouseJsonMemberTranslator</c> resolve against the stored document.
+/// Use <c>[JsonPropertyName]</c> on the POCO if a different on-the-wire name is needed.
 /// </para>
 /// </remarks>
 /// <typeparam name="T">The POCO type to convert.</typeparam>
@@ -22,7 +25,6 @@ public class ClickHouseJsonValueConverter<T> : ValueConverter<T, string>
 {
     private static readonly JsonSerializerOptions DefaultOptions = new()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         WriteIndented = false
     };
@@ -76,7 +78,6 @@ public static class ClickHouseJsonValueConverterFactory
 {
     private static readonly JsonSerializerOptions DefaultOptions = new()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         WriteIndented = false
     };

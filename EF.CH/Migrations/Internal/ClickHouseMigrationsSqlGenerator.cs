@@ -827,24 +827,27 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         builder.Append(GetLayoutSql(layout, layoutOptions));
         builder.AppendLine(")");
 
-        // LIFETIME
-        if (lifetimeMin == 0 && lifetimeMax == 0)
+        // LIFETIME — skip for Direct layout (ClickHouse rejects it as redundant).
+        if (layout != DictionaryLayout.Direct)
         {
-            builder.AppendLine("LIFETIME(0)");
-        }
-        else if (lifetimeMin == lifetimeMax || lifetimeMin == 0)
-        {
-            builder.Append("LIFETIME(");
-            builder.Append(lifetimeMax.ToString());
-            builder.AppendLine(")");
-        }
-        else
-        {
-            builder.Append("LIFETIME(MIN ");
-            builder.Append(lifetimeMin.ToString());
-            builder.Append(" MAX ");
-            builder.Append(lifetimeMax.ToString());
-            builder.AppendLine(")");
+            if (lifetimeMin == 0 && lifetimeMax == 0)
+            {
+                builder.AppendLine("LIFETIME(0)");
+            }
+            else if (lifetimeMin == lifetimeMax || lifetimeMin == 0)
+            {
+                builder.Append("LIFETIME(");
+                builder.Append(lifetimeMax.ToString());
+                builder.AppendLine(")");
+            }
+            else
+            {
+                builder.Append("LIFETIME(MIN ");
+                builder.Append(lifetimeMin.ToString());
+                builder.Append(" MAX ");
+                builder.Append(lifetimeMax.ToString());
+                builder.AppendLine(")");
+            }
         }
 
         if (terminate)
@@ -1272,6 +1275,15 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                               ?? GetEntityAnnotation<ulong?>(entityType, ClickHouseAnnotationNames.KeeperMapKeysLimit);
         var isKeeperMap = string.Equals(engine, ClickHouseEngineNames.KeeperMap, StringComparison.OrdinalIgnoreCase);
 
+        // External integration engines (PostgreSQL/MySQL/Redis/ODBC) store data on the
+        // remote server, so the local ClickHouse table doesn't need an ORDER BY clause.
+        // Redis specifically requires `PRIMARY KEY <col>` and rejects ORDER BY entirely.
+        var isExternalEngine = string.Equals(engine, ClickHouseEngineNames.PostgreSQL, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(engine, ClickHouseEngineNames.MySQL, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(engine, ClickHouseEngineNames.Redis, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(engine, ClickHouseEngineNames.ODBC, StringComparison.OrdinalIgnoreCase);
+        var isRedis = string.Equals(engine, ClickHouseEngineNames.Redis, StringComparison.OrdinalIgnoreCase);
+
         // External integration engine arguments (PostgreSQL/MySQL/Redis/ODBC).
         var externalEngineArgs = GetAnnotation<string>(operation, ClickHouseAnnotationNames.ExternalEngineArguments)
                               ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.ExternalEngineArguments);
@@ -1378,21 +1390,23 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         }
 
         // PARTITION BY
-        if (!isKeeperMap && !string.IsNullOrEmpty(partitionBy))
+        if (!isKeeperMap && !isExternalEngine && !string.IsNullOrEmpty(partitionBy))
         {
             builder.AppendLine();
             builder.Append($"PARTITION BY {partitionBy}");
         }
 
-        // ORDER BY (required for MergeTree family)
-        if (!isKeeperMap && orderBy is { Length: > 0 })
+        // ORDER BY (required for MergeTree family). Skipped for KeeperMap and the
+        // external integration engines — Redis specifically rejects ORDER BY and
+        // requires PRIMARY KEY <col>; the others just don't need it.
+        if (!isKeeperMap && !isExternalEngine && orderBy is { Length: > 0 })
         {
             builder.AppendLine();
             builder.Append("ORDER BY (");
             builder.Append(string.Join(", ", orderBy.Select(c => Dependencies.SqlGenerationHelper.DelimitIdentifier(c))));
             builder.Append(")");
         }
-        else if (!isKeeperMap && ClickHouseEngineNames.IsMergeTreeFamily(engine))
+        else if (!isKeeperMap && !isExternalEngine && ClickHouseEngineNames.IsMergeTreeFamily(engine))
         {
             // Default ORDER BY using primary key columns
             var pkColumns = operation.PrimaryKey?.Columns;
@@ -1411,24 +1425,37 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             }
         }
 
-        // PRIMARY KEY (optional, defaults to ORDER BY)
-        if (primaryKey is { Length: > 0 })
+        // PRIMARY KEY. For Redis (StorageRedis) the engine *requires* PRIMARY KEY when
+        // the user-declared key isn't propagated via the optional annotation; fall back
+        // to operation.PrimaryKey?.Columns from HasKey(...).
+        var primaryKeyToEmit = primaryKey;
+        if (primaryKeyToEmit is null or { Length: 0 } && isRedis)
+        {
+            primaryKeyToEmit = operation.PrimaryKey?.Columns;
+            if (primaryKeyToEmit is null or { Length: 0 })
+            {
+                throw new InvalidOperationException(
+                    $"ENGINE = Redis requires a primary key column. Add HasKey(...) on entity mapped to table '{operation.Name}'.");
+            }
+        }
+
+        if (primaryKeyToEmit is { Length: > 0 })
         {
             builder.AppendLine();
             builder.Append("PRIMARY KEY (");
-            builder.Append(string.Join(", ", primaryKey.Select(c => Dependencies.SqlGenerationHelper.DelimitIdentifier(c))));
+            builder.Append(string.Join(", ", primaryKeyToEmit.Select(c => Dependencies.SqlGenerationHelper.DelimitIdentifier(c))));
             builder.Append(")");
         }
 
         // SAMPLE BY
-        if (!isKeeperMap && !string.IsNullOrEmpty(sampleBy))
+        if (!isKeeperMap && !isExternalEngine && !string.IsNullOrEmpty(sampleBy))
         {
             builder.AppendLine();
             builder.Append($"SAMPLE BY {sampleBy}");
         }
 
         // TTL
-        if (!isKeeperMap && !string.IsNullOrEmpty(ttl))
+        if (!isKeeperMap && !isExternalEngine && !string.IsNullOrEmpty(ttl))
         {
             builder.AppendLine();
             builder.Append($"TTL {ttl}");
@@ -2227,9 +2254,18 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         var tableName = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Table!, operation.Schema);
         var indexName = Dependencies.SqlGenerationHelper.DelimitIdentifier(operation.Name);
 
+        // Mirror the ON CLUSTER resolution used by the matching ADD INDEX path
+        // above. Without it, DROP INDEX runs only on the local replica — silent
+        // replication divergence on multi-replica clusters.
+        var entityType = model?.GetEntityTypes().FirstOrDefault(e =>
+            e.GetTableName() == operation.Table
+            && (e.GetSchema() ?? model.GetDefaultSchema()) == operation.Schema);
+        var onClusterClause = GetOnClusterClause(operation.Table, operation.Schema, entityType, model, operation);
+
         builder
             .Append("ALTER TABLE ")
             .Append(tableName)
+            .Append(onClusterClause)
             .Append(" DROP INDEX IF EXISTS ")
             .Append(indexName);
 

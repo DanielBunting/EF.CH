@@ -152,12 +152,17 @@ public static class ClickHouseDbContextOptionsExtensions
     }
 
     /// <summary>
-    /// Registers the provider's always-on interceptors (currently the QueryStats capture
-    /// used by <c>ToListWithStatsAsync</c>) onto the options builder.
+    /// Registers the provider's always-on interceptors: the QueryStats capture used by
+    /// <c>ToListWithStatsAsync</c>, and the FromSql placeholder rewriter that bridges
+    /// EF Core's bare-<c>pN</c> substitution into ClickHouse's required
+    /// <c>{pN:Type}</c> placeholder form (see
+    /// <see cref="EF.CH.Infrastructure.ClickHouseFromSqlPlaceholderInterceptor"/>).
     /// </summary>
     private static void AddProviderInterceptors(DbContextOptionsBuilder optionsBuilder)
     {
-        optionsBuilder.AddInterceptors(new ClickHouseQueryStatsInterceptor());
+        optionsBuilder.AddInterceptors(
+            new ClickHouseQueryStatsInterceptor(),
+            new ClickHouseFromSqlPlaceholderInterceptor());
     }
 }
 

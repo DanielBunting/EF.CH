@@ -112,10 +112,23 @@ public static class ClusterConfigTemplates
     /// </summary>
     public static byte[] BuildSingleNodeKeeperConfig(string hostname)
     {
+        // remote_servers declares a self-referencing test_shard_localhost cluster so
+        // distributed-scaffolding tests (`Scaffold_Distributed_*`) can target it on the
+        // single-node fixture without requiring the full ShardedClusterFixture spin-up.
         var xml = $@"<clickhouse>
 {BuildKeeperXml(serverId: 1, hostnames: new[] { hostname })}
 {BuildZooKeeperClientXml(new[] { hostname })}
     <keeper_map_path_prefix>/clickhouse/keeper_map</keeper_map_path_prefix>
+    <remote_servers>
+        <test_shard_localhost>
+            <shard>
+                <replica>
+                    <host>{hostname}</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </test_shard_localhost>
+    </remote_servers>
 </clickhouse>";
         return Encoding.UTF8.GetBytes(xml);
     }

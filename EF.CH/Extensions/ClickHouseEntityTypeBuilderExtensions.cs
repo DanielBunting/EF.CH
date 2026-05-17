@@ -1263,6 +1263,15 @@ public static class ClickHouseEntityTypeBuilderExtensions
     /// <summary>
     /// <c>ENGINE = ODBC(connection_string, database, table)</c>.
     /// </summary>
+    /// <remarks>
+    /// ClickHouse's automatic password masking in <c>system.tables.engine_full</c> covers
+    /// <c>MySQL(...)</c> / <c>PostgreSQL(...)</c> patterns but not <c>ODBC(...)</c>, so any
+    /// password embedded in <paramref name="connectionString"/> is readable by anyone with
+    /// default <c>SELECT</c> on <c>system.tables</c>. When this method detects <c>PWD=</c> /
+    /// <c>PASSWORD=</c> in the connection string, a warning is emitted via
+    /// <see cref="System.Diagnostics.Trace.TraceWarning(string)"/>. Prefer DSNs with
+    /// credentials configured server-side in <c>odbc.ini</c>.
+    /// </remarks>
     public static EntityTypeBuilder<TEntity> UseOdbcEngine<TEntity>(
         this EntityTypeBuilder<TEntity> builder,
         string connectionString, string externalDatabase, string externalTable) where TEntity : class
@@ -1271,10 +1280,52 @@ public static class ClickHouseEntityTypeBuilderExtensions
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrWhiteSpace(externalDatabase);
         ArgumentException.ThrowIfNullOrWhiteSpace(externalTable);
+
+        WarnIfOdbcConnectionStringExposesPassword(connectionString, externalTable);
+
         builder.HasAnnotation(ClickHouseAnnotationNames.Engine, ClickHouseEngineNames.ODBC);
         builder.HasAnnotation(ClickHouseAnnotationNames.ExternalEngineArguments,
             string.Join(", ", new[] { connectionString, externalDatabase, externalTable }.Select(SqlLiteral)));
         return builder;
+    }
+
+    private static void WarnIfOdbcConnectionStringExposesPassword(string connectionString, string externalTable)
+    {
+        var span = connectionString.AsSpan();
+        if (ContainsCaseInsensitive(span, "PWD=") || ContainsCaseInsensitive(span, "PASSWORD="))
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"EF.CH: UseOdbcEngine for table '{externalTable}' embeds a password in the connection string. " +
+                "ClickHouse does not mask ODBC engine arguments in system.tables.engine_full, so the password " +
+                "is readable by anyone with SELECT on system.tables. Move the credential into odbc.ini server-side " +
+                "and reference it via DSN= only.");
+        }
+    }
+
+    private static bool ContainsCaseInsensitive(ReadOnlySpan<char> haystack, string needle)
+    {
+        if (needle.Length == 0 || haystack.Length < needle.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i <= haystack.Length - needle.Length; i++)
+        {
+            var match = true;
+            for (var j = 0; j < needle.Length; j++)
+            {
+                if (char.ToUpperInvariant(haystack[i + j]) != char.ToUpperInvariant(needle[j]))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>

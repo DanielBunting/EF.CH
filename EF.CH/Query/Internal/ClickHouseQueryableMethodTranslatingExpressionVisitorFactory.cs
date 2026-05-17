@@ -379,6 +379,7 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
     /// <summary>
     /// Translates the WithRawFilter() extension method.
     /// Stores the raw SQL string in options for injection into the WHERE clause.
+    /// Multiple calls accumulate via AND, mirroring how chained Where() composes.
     /// </summary>
     private Expression TranslateWithRawFilter(MethodCallExpression methodCallExpression)
     {
@@ -395,7 +396,9 @@ public class ClickHouseQueryableMethodTranslatingExpressionVisitor
             throw new ArgumentException("WithRawFilter SQL condition cannot be empty.");
         }
 
-        _options.RawFilterSql = rawSql;
+        _options.RawFilterSql = string.IsNullOrEmpty(_options.RawFilterSql)
+            ? rawSql
+            : $"({_options.RawFilterSql}) AND ({rawSql})";
 
         return source;
     }

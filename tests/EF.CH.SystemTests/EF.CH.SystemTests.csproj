@@ -12,6 +12,7 @@
   <ItemGroup>
     <PackageReference Include="ClickHouse.Driver" Version="1.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="Minio" Version="7.0.0" />
     <PackageReference Include="Testcontainers" Version="4.9.0" />
     <PackageReference Include="Testcontainers.ClickHouse" Version="4.9.0" />
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.9.0" />

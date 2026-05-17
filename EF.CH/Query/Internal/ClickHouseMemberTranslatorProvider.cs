@@ -17,6 +17,7 @@ public class ClickHouseMemberTranslatorProvider : RelationalMemberTranslatorProv
         // Register ClickHouse-specific member translators
         AddTranslators(
         [
+            new ClickHouseJsonMemberTranslator(sqlExpressionFactory),
             new ClickHouseStringMemberTranslator(sqlExpressionFactory),
             new ClickHouseDateTimeMemberTranslator(sqlExpressionFactory),
             new ClickHouseDateOnlyMemberTranslator(sqlExpressionFactory),

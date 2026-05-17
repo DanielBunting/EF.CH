@@ -123,6 +123,11 @@ public partial class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             ["Date"] = new ClickHouseDateTypeMapping(),
             ["Date32"] = new ClickHouseDate32TypeMapping(),
             ["Time"] = new ClickHouseTimeTypeMapping(),
+            // 32-bit DateTime (no precision): range 1970-2106, second precision, 4 bytes.
+            // Distinct from DateTime64(N) which is 64-bit, wider range, sub-second.
+            // Users who write HasColumnType("DateTime") get exactly that — not silently
+            // upsized to DateTime64(3) like the default DateTime CLR mapping would emit.
+            ["DateTime"] = new ClickHouseDateTimeSecondsTypeMapping(),
 
             // JSON is intentionally not registered here; ParseStoreType's JSON branch
             // honours the caller-supplied clrType (so JsonDocument properties get a
@@ -285,6 +290,16 @@ public partial class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             {
                 return innerMapping.WithStoreTypeAndSize($"Nullable({innerMapping.StoreType})", null);
             }
+        }
+
+        // Handle DateTime('TimeZone') — 32-bit DateTime with explicit zone.
+        // Distinct from DateTime64(p, 'TZ') which is the 64-bit form. Bare "DateTime"
+        // is caught by StoreTypeMappings above; this regex handles the (TZ) form.
+        var dateTimeTzMatch = DateTimeTimeZoneRegex().Match(storeTypeName);
+        if (dateTimeTzMatch.Success)
+        {
+            var timezone = dateTimeTzMatch.Groups[1].Value.Trim('\'', '"');
+            return new ClickHouseDateTimeSecondsTypeMapping(timezone);
         }
 
         // Handle DateTime64(precision) or DateTime64(precision, timezone)
@@ -667,6 +682,21 @@ public partial class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             return null;
         }
 
+        // EF Core's RelationalTypeMappingInfo(Type) constructor unwraps Nullable<T>
+        // (via TypeMappingInfo.UnwrapNullableType), so passing `int?` through it yields
+        // a mapping with StoreType="Int32" instead of "Nullable(Int32)". For array
+        // element types this matters: an `int?[]` parameter must serialise as
+        // Array(Nullable(Int32)) so NULL values round-trip and the CH server doesn't
+        // reject the cast on insertion. Re-wrap here when the element CLR type is
+        // a Nullable<T> but the mapping came back non-nullable.
+        if (Nullable.GetUnderlyingType(elementType) is not null
+            && !elementMapping.StoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase))
+        {
+            elementMapping = elementMapping.WithStoreTypeAndSize(
+                $"Nullable({elementMapping.StoreType})",
+                elementMapping.Size);
+        }
+
         return new ClickHouseArrayTypeMapping(clrType, elementMapping);
     }
 
@@ -747,6 +777,21 @@ public partial class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             if (elementMapping is null)
             {
                 return null;
+            }
+
+            // EF Core's RelationalTypeMappingInfo(Type) constructor unwraps Nullable<T>
+            // (via TypeMappingInfo.UnwrapNullableType), so passing `int?` through it
+            // yields a mapping with StoreType="Int32" instead of "Nullable(Int32)".
+            // For tuple element types this matters: a `(int?, string)` column must
+            // emit as `Tuple(Nullable(Int32), String)` so NULL element values round-
+            // trip correctly. Re-wrap when the element CLR type is `Nullable<T>` but
+            // the mapping came back non-nullable. Same pattern as FindArrayMapping.
+            if (Nullable.GetUnderlyingType(typeArg) is not null
+                && !elementMapping.StoreType.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase))
+            {
+                elementMapping = elementMapping.WithStoreTypeAndSize(
+                    $"Nullable({elementMapping.StoreType})",
+                    elementMapping.Size);
             }
 
             elementMappings.Add(elementMapping);
@@ -840,6 +885,9 @@ public partial class ClickHouseTypeMappingSource : RelationalTypeMappingSource
 
     [GeneratedRegex(@"^DateTime64\((\d+)(?:\s*,\s*'?([^']+)'?)?\)$", RegexOptions.IgnoreCase)]
     private static partial Regex DateTime64Regex();
+
+    [GeneratedRegex(@"^DateTime\(\s*'?([^')]+)'?\s*\)$", RegexOptions.IgnoreCase)]
+    private static partial Regex DateTimeTimeZoneRegex();
 
     [GeneratedRegex(@"^Decimal\((\d+)\s*,\s*(\d+)\)$", RegexOptions.IgnoreCase)]
     private static partial Regex DecimalRegex();

@@ -28,14 +28,15 @@ public class DeleteTests : IAsyncLifetime
     #region SaveChanges Delete Tests
 
     [Fact]
-    public async Task CanDeleteEntity_WithSimpleKey()
+    public async Task RemoveEntity_SaveChanges_SimpleKey_ThrowsUnsupported()
     {
+        // SaveChanges-driven DELETE routes through ALTER TABLE … DELETE (an async
+        // mutation) or lightweight delete; neither composes cleanly with the
+        // change-tracker's "save then resume" model. ExecuteDeleteAsync is the
+        // explicit, supported path (see ExecuteDeleteAsync_DeletesMatchingRows below).
         await using var context = CreateContext<DeleteTestContext>();
-
-        // Create table
         await context.Database.EnsureCreatedAsync();
 
-        // Insert an entity
         var entity = new DeleteEvent
         {
             Id = Guid.NewGuid(),
@@ -45,61 +46,43 @@ public class DeleteTests : IAsyncLifetime
         context.Events.Add(entity);
         await context.SaveChangesAsync();
 
-        // Clear tracking
         context.ChangeTracker.Clear();
-
-        // Retrieve and delete
         var toDelete = await context.Events.FirstAsync(e => e.Id == entity.Id);
         context.Events.Remove(toDelete);
-        await context.SaveChangesAsync();
 
-        // Verify deleted
-        context.ChangeTracker.Clear();
-        var exists = await context.Events.AnyAsync(e => e.Id == entity.Id);
-        Assert.False(exists);
+        var ex = await Assert.ThrowsAsync<ClickHouseUnsupportedOperationException>(
+            () => context.SaveChangesAsync());
+        Assert.Equal(ClickHouseUnsupportedOperationException.OperationCategory.Delete, ex.Category);
+        Assert.Equal("DeleteEvents", ex.TableName);
     }
 
     [Fact]
-    public async Task CanDeleteEntity_WithCompositeKey()
+    public async Task RemoveEntity_SaveChanges_CompositeKey_ThrowsUnsupported()
     {
         await using var context = CreateContext<CompositeKeyDeleteContext>();
-
-        // Create table
         await context.Database.EnsureCreatedAsync();
 
         var orderId = Guid.NewGuid();
         var productId = 42;
 
-        // Insert
-        var entity = new OrderItem
-        {
-            OrderId = orderId,
-            ProductId = productId,
-            Quantity = 5
-        };
+        var entity = new OrderItem { OrderId = orderId, ProductId = productId, Quantity = 5 };
         context.OrderItems.Add(entity);
         await context.SaveChangesAsync();
 
-        // Clear and delete
         context.ChangeTracker.Clear();
         var toDelete = await context.OrderItems.FirstAsync(e => e.OrderId == orderId && e.ProductId == productId);
         context.OrderItems.Remove(toDelete);
-        await context.SaveChangesAsync();
 
-        // Verify deleted
-        context.ChangeTracker.Clear();
-        var exists = await context.OrderItems.AnyAsync(e => e.OrderId == orderId && e.ProductId == productId);
-        Assert.False(exists);
+        await Assert.ThrowsAsync<ClickHouseUnsupportedOperationException>(
+            () => context.SaveChangesAsync());
     }
 
     [Fact]
-    public async Task DeleteMultipleEntities_GeneratesSeparateStatements()
+    public async Task RemoveRange_SaveChanges_ThrowsUnsupported()
     {
         await using var context = CreateContext<DeleteTestContext>();
-
         await context.Database.EnsureCreatedAsync();
 
-        // Insert multiple entities
         var entities = new[]
         {
             new DeleteEvent { Id = Guid.NewGuid(), Name = "Event 1", CreatedAt = DateTime.UtcNow },
@@ -109,16 +92,12 @@ public class DeleteTests : IAsyncLifetime
         context.Events.AddRange(entities);
         await context.SaveChangesAsync();
 
-        // Delete all
         context.ChangeTracker.Clear();
         var toDelete = await context.Events.ToListAsync();
         context.Events.RemoveRange(toDelete);
-        await context.SaveChangesAsync();
 
-        // Verify all deleted
-        context.ChangeTracker.Clear();
-        var count = await context.Events.CountAsync();
-        Assert.Equal(0, count);
+        await Assert.ThrowsAsync<ClickHouseUnsupportedOperationException>(
+            () => context.SaveChangesAsync());
     }
 
     #endregion

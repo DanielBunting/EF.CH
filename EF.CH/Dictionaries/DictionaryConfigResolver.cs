@@ -320,8 +320,20 @@ public class DictionaryConfigResolver : IDictionaryConfigResolver
 
     private void GenerateLifetime(IEntityType entityType, StringBuilder sb)
     {
-        var lifetimeMin = entityType.FindAnnotation(ClickHouseAnnotationNames.DictionaryLifetimeMin)?.Value as int? ?? 0;
-        var lifetimeMax = entityType.FindAnnotation(ClickHouseAnnotationNames.DictionaryLifetimeMax)?.Value as int? ?? 300;
+        var layout = entityType.FindAnnotation(ClickHouseAnnotationNames.DictionaryLayout)?.Value as DictionaryLayout?
+            ?? DictionaryLayout.Hashed;
+
+        // ClickHouse rejects LIFETIME on Direct dictionaries with
+        // "BAD_ARGUMENTS: 'lifetime' parameter is redundant for the dictionary of layout 'direct'".
+        if (layout == DictionaryLayout.Direct)
+        {
+            return;
+        }
+
+        var lifetimeMinAnn = entityType.FindAnnotation(ClickHouseAnnotationNames.DictionaryLifetimeMin)?.Value as int?;
+        var lifetimeMaxAnn = entityType.FindAnnotation(ClickHouseAnnotationNames.DictionaryLifetimeMax)?.Value as int?;
+        var lifetimeMin = lifetimeMinAnn ?? 0;
+        var lifetimeMax = lifetimeMaxAnn ?? 300;
 
         if (lifetimeMin == 0 && lifetimeMax == 0)
         {
