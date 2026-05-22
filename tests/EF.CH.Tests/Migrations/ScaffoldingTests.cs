@@ -127,6 +127,117 @@ public class ScaffoldingTests : IAsyncLifetime
         Assert.Equal("intHash32(user_id)", metadata.SampleBy);
     }
 
+    // --- Replicated variants -------------------------------------------------
+    // Pin: the parser must unwrap the "Replicated" prefix so the model annotation
+    // path uses the base engine name + IsReplicated/ReplicatedPath/ReplicaName,
+    // matching the production-code convention in ClickHouseMigrationsSqlGenerator.
+
+    [Fact]
+    public void EngineParser_ReplicatedMergeTree_LiftsZkPathAndReplicaName()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "ReplicatedMergeTree",
+            "ReplicatedMergeTree('/clickhouse/tables/{uuid}', '{replica}')",
+            "id",
+            null,
+            null,
+            null);
+
+        Assert.Equal("MergeTree", metadata.EngineName);
+        Assert.True(metadata.IsReplicated);
+        Assert.Equal("/clickhouse/tables/{uuid}", metadata.ReplicatedPath);
+        Assert.Equal("{replica}", metadata.ReplicaName);
+    }
+
+    [Fact]
+    public void EngineParser_ReplicatedReplacingMergeTree_PreservesVersionColumnAfterZkArgs()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "ReplicatedReplacingMergeTree",
+            "ReplicatedReplacingMergeTree('/clickhouse/tables/{uuid}', '{replica}', 'Version')",
+            "Id",
+            null,
+            null,
+            null);
+
+        Assert.Equal("ReplacingMergeTree", metadata.EngineName);
+        Assert.True(metadata.IsReplicated);
+        Assert.Equal("/clickhouse/tables/{uuid}", metadata.ReplicatedPath);
+        Assert.Equal("{replica}", metadata.ReplicaName);
+        Assert.Equal("Version", metadata.VersionColumn);
+    }
+
+    [Fact]
+    public void EngineParser_ReplicatedCollapsingMergeTree_PreservesSignColumnAfterZkArgs()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "ReplicatedCollapsingMergeTree",
+            "ReplicatedCollapsingMergeTree('/clickhouse/tables/{uuid}', '{replica}', 'Sign')",
+            "UserId",
+            null,
+            null,
+            null);
+
+        Assert.Equal("CollapsingMergeTree", metadata.EngineName);
+        Assert.True(metadata.IsReplicated);
+        Assert.Equal("Sign", metadata.SignColumn);
+    }
+
+    [Fact]
+    public void EngineParser_ReplicatedVersionedCollapsingMergeTree_PreservesSignAndVersionAfterZkArgs()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "ReplicatedVersionedCollapsingMergeTree",
+            "ReplicatedVersionedCollapsingMergeTree('/zk', '{replica}', 'Sign', 'Version')",
+            "Id",
+            null,
+            null,
+            null);
+
+        Assert.Equal("VersionedCollapsingMergeTree", metadata.EngineName);
+        Assert.True(metadata.IsReplicated);
+        Assert.Equal("Sign", metadata.SignColumn);
+        Assert.Equal("Version", metadata.VersionColumn);
+    }
+
+    [Fact]
+    public void EngineParser_ReplicatedGraphiteMergeTree_PreservesConfigSectionAfterZkArgs()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "ReplicatedGraphiteMergeTree",
+            "ReplicatedGraphiteMergeTree('/clickhouse/tables/{uuid}', '{replica}', 'graphite_rollup')",
+            "Path, Time",
+            null,
+            null,
+            null);
+
+        Assert.Equal("GraphiteMergeTree", metadata.EngineName);
+        Assert.True(metadata.IsReplicated);
+        Assert.Equal("graphite_rollup", metadata.GraphiteConfigSection);
+    }
+
+    [Fact]
+    public void EngineParser_NonReplicated_LeavesIsReplicatedFalse()
+    {
+        var parser = new ClickHouseEngineParser();
+        var metadata = parser.Parse(
+            "MergeTree",
+            "MergeTree",
+            "id",
+            null,
+            null,
+            null);
+
+        Assert.False(metadata.IsReplicated);
+        Assert.Null(metadata.ReplicatedPath);
+        Assert.Null(metadata.ReplicaName);
+    }
+
     #endregion
 
     #region Integration Tests

@@ -746,6 +746,28 @@ public partial class ClickHouseDatabaseModelFactory : IDatabaseModelFactory
         {
             table[ClickHouseAnnotationNames.SignColumn] = metadata.SignColumn;
         }
+
+        // Graphite rollup config section name (GraphiteMergeTree)
+        if (!string.IsNullOrEmpty(metadata.GraphiteConfigSection))
+        {
+            table[ClickHouseAnnotationNames.GraphiteConfigSection] = metadata.GraphiteConfigSection;
+        }
+
+        // Replication: parser unwraps Replicated* prefix and lifts the ZK path /
+        // replica name onto the metadata, so the round-trip survives DDL regeneration
+        // (which prepends "Replicated" and emits these args when IsReplicated is set).
+        if (metadata.IsReplicated)
+        {
+            table[ClickHouseAnnotationNames.IsReplicated] = true;
+            if (!string.IsNullOrEmpty(metadata.ReplicatedPath))
+            {
+                table[ClickHouseAnnotationNames.ReplicatedPath] = metadata.ReplicatedPath;
+            }
+            if (!string.IsNullOrEmpty(metadata.ReplicaName))
+            {
+                table[ClickHouseAnnotationNames.ReplicaName] = metadata.ReplicaName;
+            }
+        }
     }
 
     /// <summary>

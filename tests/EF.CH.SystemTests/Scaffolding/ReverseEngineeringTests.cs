@@ -126,6 +126,41 @@ public sealed class ReverseEngineeringTests
         Assert.Equal("Nullable(String)", nameCol.StoreType);
     }
 
+    [Fact]
+    public async Task Scaffold_ReplicatedReplacingMergeTree_PreservesBaseEngineAndReplicationAndVersion()
+    {
+        await ResetAsync();
+
+        // Replicated variants are how ClickHouse names them in system.tables; the
+        // scaffolder must unwrap the prefix so the model annotation holds the *base*
+        // engine name + IsReplicated/ReplicatedPath/ReplicaName, matching the
+        // production-code convention enforced by ClickHouseMigrationsSqlGenerator.
+        // Pinned for ReplacingMergeTree because it also carries an engine-specific
+        // positional arg (Version) — proving the parser correctly skips the two
+        // replication args before dispatching to the engine-specific switch.
+        await RawClickHouse.ExecuteAsync(Conn, @"
+            CREATE TABLE replicated_users (
+                Id UInt64,
+                Name String,
+                Version UInt64
+            )
+            ENGINE = ReplicatedReplacingMergeTree(
+                '/clickhouse/tables/replicated_users',
+                '{replica}',
+                Version)
+            ORDER BY Id");
+
+        var model = CreateFactory().Create(Conn, new DatabaseModelFactoryOptions());
+        var t = model.Tables.Single(x => x.Name == "replicated_users");
+
+        Assert.Equal("ReplacingMergeTree", t[ClickHouseAnnotationNames.Engine]);
+        Assert.Equal(true, t[ClickHouseAnnotationNames.IsReplicated]);
+        Assert.Equal("/clickhouse/tables/replicated_users",
+            t[ClickHouseAnnotationNames.ReplicatedPath]);
+        Assert.Equal("{replica}", t[ClickHouseAnnotationNames.ReplicaName]);
+        Assert.Equal("Version", t[ClickHouseAnnotationNames.VersionColumn]);
+    }
+
     private async Task ResetAsync()
     {
         await RawClickHouse.ExecuteAsync(Conn, "DROP DICTIONARY IF EXISTS \"dict_lookup\"");

@@ -61,6 +61,13 @@ public static class ClickHouseAnnotationNames
     /// </summary>
     public const string SignColumn = Prefix + "SignColumn";
 
+    /// <summary>
+    /// The &lt;graphite_rollup&gt; config section name for GraphiteMergeTree.
+    /// Referenced by name; the section itself lives in the ClickHouse server's
+    /// <c>config.xml</c> / <c>config.d/*.xml</c> and is administered out-of-band.
+    /// </summary>
+    public const string GraphiteConfigSection = Prefix + "GraphiteConfigSection";
+
     #region Materialized Views
 
     /// <summary>

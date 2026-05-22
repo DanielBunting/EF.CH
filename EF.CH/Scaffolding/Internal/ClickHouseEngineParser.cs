@@ -18,6 +18,8 @@ public partial class ClickHouseEngineParser
     /// <param name="primaryKey">The primary_key column value</param>
     /// <param name="samplingKey">The sampling_key column value</param>
     /// <returns>Parsed engine metadata</returns>
+    private const string ReplicatedPrefix = "Replicated";
+
     public EngineMetadata Parse(
         string engine,
         string engineFull,
@@ -26,17 +28,33 @@ public partial class ClickHouseEngineParser
         string? primaryKey,
         string? samplingKey)
     {
+        // Replicated MergeTree variants come back from system.tables as
+        // "ReplicatedXxxMergeTree". Per the convention enforced by
+        // ClickHouseMigrationsSqlGenerator, the model annotation should hold the
+        // *base* engine name with replication carried separately on
+        // IsReplicated / ReplicatedPath / ReplicaName. Unwrap here so the rest of
+        // the pipeline (annotation propagation, DDL regeneration on round-trip)
+        // sees a symmetric model regardless of whether the source table was
+        // replicated.
+        var isReplicated = engine.StartsWith(ReplicatedPrefix, StringComparison.Ordinal)
+                        && engine.Length > ReplicatedPrefix.Length;
+        var baseEngine = isReplicated ? engine[ReplicatedPrefix.Length..] : engine;
+
         var metadata = new EngineMetadata
         {
-            EngineName = engine,
+            EngineName = baseEngine,
+            IsReplicated = isReplicated,
             OrderBy = ParseKeyColumns(sortingKey),
             PartitionBy = string.IsNullOrWhiteSpace(partitionKey) ? null : partitionKey.Trim(),
             PrimaryKey = ParseKeyColumns(primaryKey),
             SampleBy = string.IsNullOrWhiteSpace(samplingKey) ? null : samplingKey.Trim()
         };
 
-        // Extract engine parameters (version/sign columns) from engine_full
-        ExtractEngineParameters(engine, engineFull, metadata);
+        // Extract engine parameters (version/sign columns) from engine_full.
+        // For replicated engines the first two positional args are the ZK path and
+        // replica name; those are stripped off here and the remaining args are
+        // dispatched to the engine-specific switch under the base engine name.
+        ExtractEngineParameters(baseEngine, engineFull, metadata, isReplicated);
 
         return metadata;
     }
@@ -44,7 +62,7 @@ public partial class ClickHouseEngineParser
     /// <summary>
     /// Extracts engine-specific parameters like version column and sign column.
     /// </summary>
-    private static void ExtractEngineParameters(string engine, string engineFull, EngineMetadata metadata)
+    private static void ExtractEngineParameters(string engine, string engineFull, EngineMetadata metadata, bool isReplicated)
     {
         // Pattern: EngineName(param1, param2, ...) possibly followed by ORDER BY, PARTITION BY, etc.
         // The engine_full from ClickHouse looks like: "ReplacingMergeTree(version) ORDER BY id"
@@ -62,6 +80,22 @@ public partial class ClickHouseEngineParser
             return;
         }
         var parameters = ParseParameters(paramsContent);
+
+        // For replicated engines, consume the first two positional args (ZK path, replica name)
+        // and dispatch the rest to the engine-specific switch. Replicated engines always emit
+        // (zkPath, replicaName, …engineSpecificArgs) — see AppendMergeTreeFamilyEngine in the
+        // SQL generator.
+        if (isReplicated && parameters.Length >= 2)
+        {
+            metadata.ReplicatedPath = parameters[0];
+            metadata.ReplicaName = parameters[1];
+            parameters = parameters[2..];
+        }
+
+        if (parameters.Length == 0)
+        {
+            return;
+        }
 
         switch (engine)
         {
@@ -216,4 +250,23 @@ public class EngineMetadata
     /// Config section for GraphiteMergeTree.
     /// </summary>
     public string? GraphiteConfigSection { get; set; }
+
+    /// <summary>
+    /// Whether the source table was created with a Replicated* engine variant.
+    /// When true, <see cref="ReplicatedPath"/> and <see cref="ReplicaName"/>
+    /// carry the first two positional engine args, and <see cref="EngineName"/>
+    /// holds the *base* (un-prefixed) engine name so DDL regeneration matches
+    /// the production convention.
+    /// </summary>
+    public bool IsReplicated { get; set; }
+
+    /// <summary>
+    /// ZooKeeper / Keeper path for replicated engines (first engine arg).
+    /// </summary>
+    public string? ReplicatedPath { get; set; }
+
+    /// <summary>
+    /// Replica name macro for replicated engines (second engine arg, typically <c>{replica}</c>).
+    /// </summary>
+    public string? ReplicaName { get; set; }
 }

@@ -1093,6 +1093,8 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                            ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.IsDeletedColumn);
         var signColumn = GetAnnotation<string>(operation, ClickHouseAnnotationNames.SignColumn)
                       ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.SignColumn);
+        var graphiteConfigSection = GetAnnotation<string>(operation, ClickHouseAnnotationNames.GraphiteConfigSection)
+                                 ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.GraphiteConfigSection);
         var settings = GetAnnotation<IDictionary<string, string>>(operation, ClickHouseAnnotationNames.Settings)
                     ?? GetEntityAnnotation<IDictionary<string, string>>(entityType, ClickHouseAnnotationNames.Settings);
 
@@ -1135,6 +1137,9 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                 break;
             case ClickHouseEngineNames.VersionedCollapsingMergeTree when !string.IsNullOrEmpty(signColumn) && !string.IsNullOrEmpty(versionColumn):
                 builder.Append($"{ClickHouseEngineNames.VersionedCollapsingMergeTree}({Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn)}, {Dependencies.SqlGenerationHelper.DelimitIdentifier(versionColumn)})");
+                break;
+            case ClickHouseEngineNames.GraphiteMergeTree when !string.IsNullOrEmpty(graphiteConfigSection):
+                builder.Append($"{ClickHouseEngineNames.GraphiteMergeTree}('{graphiteConfigSection.Replace("'", "''")}')");
                 break;
 
             // Distributed engine
@@ -1250,6 +1255,8 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                            ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.IsDeletedColumn);
         var signColumn = GetAnnotation<string>(operation, ClickHouseAnnotationNames.SignColumn)
                       ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.SignColumn);
+        var graphiteConfigSection = GetAnnotation<string>(operation, ClickHouseAnnotationNames.GraphiteConfigSection)
+                                 ?? GetEntityAnnotation<string>(entityType, ClickHouseAnnotationNames.GraphiteConfigSection);
         var settings = GetAnnotation<IDictionary<string, string>>(operation, ClickHouseAnnotationNames.Settings)
                     ?? GetEntityAnnotation<IDictionary<string, string>>(entityType, ClickHouseAnnotationNames.Settings);
 
@@ -1305,6 +1312,13 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
         var quotedSign = string.IsNullOrEmpty(signColumn)
             ? null
             : Dependencies.SqlGenerationHelper.DelimitIdentifier(signColumn);
+        // GraphiteMergeTree's rollup-config section is a server-side config-section *name*
+        // (a SQL string literal), not an identifier — quote-and-escape inline so it lands
+        // inside the engine arglist as 'name', not "name". Matches the Distributed/KeeperMap
+        // engines' string-literal handling elsewhere in this file.
+        var quotedGraphiteConfigSection = string.IsNullOrEmpty(graphiteConfigSection)
+            ? null
+            : $"'{graphiteConfigSection.Replace("'", "''")}'";
 
         // Generate engine with parameters
         switch (engine)
@@ -1331,6 +1345,9 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
                 break;
             case ClickHouseEngineNames.VersionedCollapsingMergeTree when quotedSign is not null && quotedVersion is not null:
                 AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, $"{quotedSign}, {quotedVersion}");
+                break;
+            case ClickHouseEngineNames.GraphiteMergeTree when quotedGraphiteConfigSection is not null:
+                AppendMergeTreeFamilyEngine(builder, engine, isReplicated, replicationPath, replicaName, quotedGraphiteConfigSection);
                 break;
 
             // Distributed engine

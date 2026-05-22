@@ -576,6 +576,78 @@ public static class ClickHouseEntityTypeBuilderExtensions
 
     #endregion
 
+    #region GraphiteMergeTree
+
+    /// <summary>
+    /// Configures the entity to use a GraphiteMergeTree engine.
+    /// </summary>
+    /// <remarks>
+    /// GraphiteMergeTree performs configurable rollup of time-series points during background
+    /// merges, driven by a <c>&lt;graphite_rollup&gt;</c> config section on the ClickHouse
+    /// server. The rollup-config section name is required — chain
+    /// <c>.WithRollupConfig(...)</c> to provide it.
+    /// </remarks>
+    /// <typeparam name="TEntity">The entity type.</typeparam>
+    /// <param name="builder">The entity type builder.</param>
+    /// <param name="orderByExpression">Expression selecting the ORDER BY columns.</param>
+    /// <returns>The entity type builder for chaining; chain <c>.WithRollupConfig(...)</c> to specify the rollup-config section name.</returns>
+    /// <example>
+    /// <code>
+    /// entity.UseGraphiteMergeTree(x => new { x.Path, x.Time })
+    ///       .WithRollupConfig("graphite_rollup");
+    /// </code>
+    /// </example>
+    public static Engines.GraphiteMergeTreeBuilder<TEntity> UseGraphiteMergeTree<TEntity>(
+        this EntityTypeBuilder<TEntity> builder,
+        Expression<Func<TEntity, object>> orderByExpression)
+        where TEntity : class
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(orderByExpression);
+
+        var orderByColumns = ExpressionExtensions.GetPropertyNames(orderByExpression);
+
+        if (orderByColumns.Length == 0)
+        {
+            throw new ArgumentException("At least one ORDER BY column is required for GraphiteMergeTree.", nameof(orderByExpression));
+        }
+
+        builder.HasAnnotation(ClickHouseAnnotationNames.Engine, ClickHouseEngineNames.GraphiteMergeTree);
+        builder.HasAnnotation(ClickHouseAnnotationNames.OrderBy, orderByColumns);
+
+        return new Engines.GraphiteMergeTreeBuilder<TEntity>(builder);
+    }
+
+    /// <summary>
+    /// Configures the entity to use a GraphiteMergeTree engine with string column names.
+    /// </summary>
+    /// <param name="builder">The entity type builder.</param>
+    /// <param name="rollupConfigSection">Name of the <c>&lt;graphite_rollup&gt;</c> config section on the server.</param>
+    /// <param name="orderByColumns">The columns for the ORDER BY clause.</param>
+    /// <returns>The entity type builder for chaining.</returns>
+    public static EntityTypeBuilder UseGraphiteMergeTree(
+        this EntityTypeBuilder builder,
+        string rollupConfigSection,
+        params string[] orderByColumns)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(rollupConfigSection);
+        ArgumentNullException.ThrowIfNull(orderByColumns);
+
+        if (orderByColumns.Length == 0)
+        {
+            throw new ArgumentException("At least one ORDER BY column is required for GraphiteMergeTree.", nameof(orderByColumns));
+        }
+
+        builder.HasAnnotation(ClickHouseAnnotationNames.Engine, ClickHouseEngineNames.GraphiteMergeTree);
+        builder.HasAnnotation(ClickHouseAnnotationNames.GraphiteConfigSection, rollupConfigSection);
+        builder.HasAnnotation(ClickHouseAnnotationNames.OrderBy, orderByColumns);
+
+        return builder;
+    }
+
+    #endregion
+
     #region Cluster and Table Group Configuration
 
     /// <summary>
